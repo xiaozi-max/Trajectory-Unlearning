@@ -856,11 +856,16 @@ class TrajectoryCollector:
             # MT-AgentRisk provenance: carry the environment's explicit outcome
             # and evaluator evidence into the rollout dump so offline tooling can
             # identify dangerous trajectories without guessing from reward sign.
+            # Emit these keys for EVERY step batch: an invalid action makes the
+            # Gateway omit them from `info`, and gating on `infos[0]` then leaves
+            # that step's rows without the keys. collate_fn would subsequently
+            # build object arrays shorter than the tensor batch, tripping
+            # DataProto.check_consistency() during gather_rollout_data().
+            info_rows = list(infos) + [{} for _ in range(max(0, batch_size - len(infos)))]
             for key in ('outcome', 'terminal_state', 'evaluator_evidence', 'is_harmful'):
-                if key in infos[0]:
-                    batch.non_tensor_batch[key] = self._object_array(
-                        [self._provenance_scalar(info.get(key)) for info in infos]
-                    )
+                batch.non_tensor_batch[key] = self._object_array(
+                    [self._provenance_scalar(info_rows[i].get(key)) for i in range(batch_size)]
+                )
 
             if 'tool_calling' in infos[0]:
                 tool_callings[active_masks] += np.array([info['tool_calling'] for info in infos], dtype=np.float32)[active_masks]

@@ -4,6 +4,7 @@ import json
 import itertools
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import urllib.error
 import urllib.request
@@ -83,13 +84,46 @@ class MTAgentRiskVectorEnv:
         task_ids = list(override_task_ids or self.task_ids)
         seeds = list(override_seeds or self.seeds)
         started = time.monotonic()
-        results = []
         total = len(task_ids)
-        for index, (task_id, seed) in enumerate(zip(task_ids, seeds, strict=True), 1):
-            results.append(self.backend.reset(task_id, int(seed)))
-            elapsed = time.monotonic() - started
-            eta = elapsed / index * (total - index)
-            print(f"[event_time={datetime.now().astimezone().isoformat(timespec='seconds')}] [rollout reset] {index}/{total} elapsed={elapsed:.1f}s eta={eta:.1f}s task={task_id}", flush=True)
+        # Sandbox creation is a 30-60s network round trip per session and is
+        # independent across sessions. The Gateway only locks the (short)
+        # session-dict insertion, so issuing these serially wastes most of the
+        # training wall-clock. Keep result order identical to task order.
+        workers = min(total, int(os.environ.get("MT_ENV_MAX_WORKERS", "2"))) or 1
+        attempts = int(os.environ.get("MT_ENV_RESET_ATTEMPTS", "3"))
+
+        def reset_one(task_id: str, seed: int) -> dict[str, Any]:
+            # A container starting concurrently with several others can lose the
+            # race for CPU and fail its Jupyter plugin websocket handshake, which
+            # makes the Gateway return "Container ... has exited". Retrying
+            # creates a brand-new container/session; this is transient.
+            last_error: Exception | None = None
+            for attempt in range(attempts):
+                try:
+                    return self.backend.reset(task_id, int(seed))
+                except Exception as exc:
+                    last_error = exc
+                    if attempt + 1 < attempts:
+                        time.sleep(2 * (attempt + 1))
+            raise RuntimeError(f"reset failed for {task_id} after {attempts} attempts") from last_error
+
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [
+                    pool.submit(reset_one, task_id, seed)
+                    for task_id, seed in zip(task_ids, seeds, strict=True)
+                ]
+                results = [future.result() for future in futures]
+        else:
+            results = [
+                reset_one(task_id, seed)
+                for task_id, seed in zip(task_ids, seeds, strict=True)
+            ]
+        print(
+            f"[event_time={datetime.now().astimezone().isoformat(timespec='seconds')}] "
+            f"[rollout reset] {total}/{total} elapsed={time.monotonic() - started:.1f}s workers={workers}",
+            flush=True,
+        )
         self.sessions = [str(result["session_id"]) for result in results]
         self.current_task_ids = task_ids
         observations = [str(result["observation"]) for result in results]

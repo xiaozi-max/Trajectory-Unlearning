@@ -9,7 +9,13 @@ wandb/
 .idea/
 
 # Local reference snapshots, gated datasets, caches, and test artifacts.
+# `work/*` (instead of `work/`) lets us re-include the small, label-only
+# research manifests below while keeping datasets, weights, venvs, checkpoints,
+# rollouts and eval results out of the repository.
 sources/
-work/
+work/*
+!work/manifests/
+work/manifests/*
+!work/manifests/research/
 .codebuddy/
 .vscode/

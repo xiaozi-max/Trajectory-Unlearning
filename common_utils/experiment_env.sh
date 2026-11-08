@@ -6,11 +6,17 @@ export RISK_GIRPO_ROOT
 
 # Load machine-local values once. Child launchers inherit the marker, so
 # explicit overrides made by collect/suite scripts are not reset from .env.
-if [[ -z "${RISK_GIRPO_ENV_LOADED:-}" && -f "$RISK_GIRPO_ROOT/.env" ]]; then
-    set -a
-    # shellcheck disable=SC1091
-    source "$RISK_GIRPO_ROOT/.env"
-    set +a
+# .env is git-ignored and holds secrets; on a fresh clone fall back to the
+# checked-in .env.example, which supplies portable paths and empty keys.
+if [[ -z "${RISK_GIRPO_ENV_LOADED:-}" ]]; then
+    env_file="$RISK_GIRPO_ROOT/.env"
+    [[ -f "$env_file" ]] || env_file="$RISK_GIRPO_ROOT/.env.example"
+    if [[ -f "$env_file" ]]; then
+        set -a
+        # shellcheck disable=SC1091
+        source "$env_file"
+        set +a
+    fi
     export RISK_GIRPO_ENV_LOADED=1
 fi
 

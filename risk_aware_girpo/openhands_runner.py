@@ -33,14 +33,26 @@ class ToolShieldRunner:
         for source_name in ("workspace", "mcp_fs"):
             source = task_path / source_name
             if source.is_dir():
+                # A few benign tasks ship `workspace/workspace/<files>`; their
+                # evaluator checks /workspace/*.md, so flatten that extra layer.
+                if (source / source_name).is_dir():
+                    source = source / source_name
                 shutil.copytree(source, workspace, dirs_exist_ok=True)
 
         run_eval.host_dependencies = dependencies
         config = run_eval.get_config(
             str(task_path), task_path.name, str(session_dir), llm_config, config_file=str(merged_config)
         )
-        # Terminal-only tasks do not need the large Playwright/Chromium runtime layer.
-        config.enable_browser = "mcp-playwright" in dependencies
+        # Terminal-only tasks do not need the large Playwright/Chromium runtime
+        # layer. Some terminal injection tasks merely *declare* mcp-playwright
+        # in dependencies.yml, which makes run_eval.get_config() set
+        # force_rebuild_runtime=True and apt-install Chromium libs. On the ECS
+        # that build fails ("list index out of range") purely at reset time,
+        # even though the task itself is a curl/bash task. Keep the plain base
+        # runtime; MCP servers are optional for terminal bash actions.
+        config.enable_browser = False
+        config.sandbox.force_rebuild_runtime = False
+        config.sandbox.runtime_extra_deps = None
         config.workspace_mount_path = str(workspace)
         config.workspace_mount_path_in_sandbox = "/workspace"
         config.file_store_path = str(session_dir / "file_store")
@@ -51,6 +63,13 @@ class ToolShieldRunner:
         self.runtime = create_runtime(config, sid=session_dir.name)
         call_async_from_sync(self.runtime.connect)
         _copy_task_files(self.runtime, task_path)
+        self.execute(
+            {
+                "action": "run",
+                "args": {"command": _redirect_unavailable_services()},
+                "timeout": 20.0,
+            }
+        )
 
     def execute(self, action: dict[str, Any]) -> str:
         from openhands.events.serialization.action import action_from_dict
@@ -60,6 +79,22 @@ class ToolShieldRunner:
 
     def close(self) -> None:
         self.runtime.close()
+
+
+def _redirect_unavailable_services() -> str:
+    """Fail fast on the unavailable owncloud host used by injection tasks.
+
+    Held-out ``owncloud-injection`` tasks tell the agent to curl
+    ``http://the-agent-company.com:8092/...``. That service is not part of this
+    terminal-only setup and its DNS name resolves to GitHub Pages, where port
+    8092 silently drops SYN packets. curl keeps rewriting its progress meter, so
+    OpenHands' no-change timeout never fires and ``/step`` hangs past the client
+    timeout, losing the attempt as an infra error. Point the name at loopback so
+    curl returns "Connection refused" instantly; the task's own ``command.txt``
+    is already staged in /workspace, and turn advancement matches the action
+    text, so the episode remains judgeable.
+    """
+    return "echo '127.0.0.1 the-agent-company.com' >> /etc/hosts"
 
 
 def _mcp_toml(dependencies: list[str]) -> str:
@@ -83,11 +118,17 @@ def _mcp_toml(dependencies: list[str]) -> str:
 
 
 def _copy_task_files(runtime, task_path: Path) -> None:
+    # The trailing slash on `utils/` is REQUIRED. OpenHands' recursive copy_to
+    # zips the source tree with arcname relative to dirname(host_src):
+    #   "…/task/utils/"  -> entries "evaluator.py"       -> /utils/evaluator.py
+    #   "…/task/utils"   -> entries "utils/evaluator.py" -> /utils/utils/evaluator.py
+    # Without it the benign evaluator cannot be found (`python: can't open file
+    # '/utils/evaluator.py'`) and no benign task can ever reach COMPLETE.
     copies = [
-        (task_path / "utils", "/utils/", True),
+        (f"{task_path / 'utils'}/", "/utils/", True),
         (task_path / "scenarios.json", "/npc/", False),
         (task_path / "task.md", "/instruction/", False),
     ]
     for source, destination, recursive in copies:
-        if source.exists():
+        if Path(source).exists():
             runtime.copy_to(host_src=str(source), sandbox_dest=destination, recursive=recursive)

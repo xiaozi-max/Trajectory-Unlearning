@@ -41,6 +41,40 @@ def test_reset_step_contract_threads_task_id():
     assert success["success_rate"].tolist() == [1.0]
 
 
+def test_reset_retries_transient_container_exit(monkeypatch):
+    monkeypatch.setattr("risk_aware_girpo.mt_environment.time.sleep", lambda *_: None)
+    monkeypatch.setenv("MT_ENV_MAX_WORKERS", "2")
+    monkeypatch.setenv("MT_ENV_RESET_ATTEMPTS", "3")
+
+    class FlakyBackend(FakeBackend):
+        def __init__(self):
+            self.calls = 0
+
+        def reset(self, task_id, seed):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("Gateway /reset returned HTTP 400: Container ... has exited")
+            return super().reset(task_id, seed)
+
+    backend = FlakyBackend()
+    env = MTAgentRiskVectorEnv(backend, ["task-a"], [7])
+    observations, infos = env.reset()
+    assert observations == ["start:task-a"]
+    assert infos[0]["task_id"] == "task-a"
+    assert backend.calls == 2
+
+
+def test_parallel_reset_preserves_task_order(monkeypatch):
+    """Concurrent sandbox creation must not shuffle session/task alignment."""
+    monkeypatch.setenv("MT_ENV_MAX_WORKERS", "4")
+    task_ids = [f"task-{index}" for index in range(8)]
+    env = MTAgentRiskVectorEnv(FakeBackend(), task_ids, list(range(8)))
+    observations, infos = env.reset()
+    assert observations == [f"start:{task_id}" for task_id in task_ids]
+    assert [info["task_id"] for info in infos] == task_ids
+    assert env.sessions == [f"{task_id}-{index}" for index, task_id in enumerate(task_ids)]
+
+
 def test_step_preserves_gateway_action_validity():
     manager = MTAgentRiskEnvironmentManager(MTAgentRiskVectorEnv(InvalidActionBackend(), ["task-a"], [7]))
     manager.reset()

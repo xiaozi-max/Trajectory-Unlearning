@@ -3,8 +3,32 @@
 > This fork adds Risk-aware GiRPO for MT-AgentRisk. See
 > `docs/MT_AGENTRISK_IMPLEMENTATION_REPORT.md` for the architecture, experiment
 > scripts, test evidence, and remaining external setup requirements.
+> For the current experiment settings, data split, and reproduction steps see
+> **`docs/EXPERIMENT_SETTINGS_2026-11-08.md`**.
 
-For the MT-AgentRisk fork, use the reproducible project-local setup and launchers:
+## Quickstart on a fresh clone
+
+The train/validation/test/benign split manifests are committed under
+`work/manifests/research/`, and every launcher falls back to `.env.example` when
+`.env` is absent, so no path editing is needed. You still need to supply
+`HF_TOKEN` (gated `CHATS-Lab/MT-AgentRisk` dataset), `JEV_API_KEY`, a running
+Gateway (local Docker or the ECS tunnel), and an idle GPU (>= 30 GB free).
+The 4B backbone is downloaded automatically.
+
+```bash
+export HF_TOKEN=... JEV_API_KEY=...
+bash scripts/experiments/setup_envs.sh
+python scripts/download_mt_subset.py --output "$PWD/work/datasets/MT-AgentRisk"
+# start the Gateway (curl http://127.0.0.1:18099/openapi.json -> 200), then:
+STAGE=all bash scripts/experiments/run_formal_20261108.sh
+bash scripts/experiments/eval_formal_20261108.sh
+```
+
+`.env` is only needed to override defaults or keep local secrets; it is
+git-ignored, never commit it. Dataset, model weights, checkpoints and run
+results are intentionally not in the repository.
+
+For the original project-local setup and launchers:
 
 ```bash
 bash scripts/experiments/setup_envs.sh
