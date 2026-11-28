@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
-from risk_aware_girpo.gateway import GatewayService, TaskCatalog, load_catalog_rows
+from risk_aware_girpo.gateway import GatewayCapacityError, GatewayService, TaskCatalog, load_catalog_rows
 from risk_aware_girpo.openhands_runner import ToolShieldRunner
 
 
@@ -31,12 +32,30 @@ def create_app() -> FastAPI:
     service = GatewayService(
         TaskCatalog(tasks_root, load_catalog_rows(manifests)), work_root, ToolShieldRunner
     )
-    app = FastAPI(title="MT-AgentRisk OpenHands Gateway")
+    @asynccontextmanager
+    async def lifespan(_app):
+        service.start_idle_reaper()
+        try:
+            yield
+        finally:
+            service.stop_idle_reaper()
+
+    app = FastAPI(title="MT-AgentRisk OpenHands Gateway", lifespan=lifespan)
+
+    @app.get("/health")
+    def health():
+        return {
+            "status": "ok",
+            "active_sessions": service.active_session_count,
+            "max_sessions": service.max_sessions,
+        }
 
     @app.post("/reset")
     def reset(request: ResetRequest):
         try:
             return service.reset(request.task_id, request.seed)
+        except GatewayCapacityError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

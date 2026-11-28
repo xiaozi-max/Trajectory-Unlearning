@@ -5,6 +5,8 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from risk_aware_girpo.session_mcp import SessionMCP
+
 
 class ToolShieldRunner:
     """Execute a small serialized action protocol in ToolShield's pinned OpenHands runtime."""
@@ -18,18 +20,37 @@ class ToolShieldRunner:
         from openhands.core.main import create_runtime
         from openhands.utils.async_utils import call_async_from_sync
 
-        config_file = Path(os.environ["AGENT_CONFIG_FILE"])
         dependencies = run_eval.read_host_dependencies(str(task_path))
+        workspace = session_dir / "workspace"
+        self.session_mcp = None
+        self.runtime = None
+        try:
+            workspace.mkdir()
+            self.session_mcp = SessionMCP.start(session_dir, dependencies)
+            self._initialize_runtime(
+                task_path, session_dir, seed, workspace, run_eval, get_llm_config_arg,
+                create_runtime, call_async_from_sync, dependencies,
+            )
+        except Exception:
+            self.close()
+            raise
+
+    def _initialize_runtime(
+        self, task_path, session_dir, seed, workspace, run_eval, get_llm_config_arg,
+        create_runtime, call_async_from_sync, dependencies,
+    ):
+        config_file = Path(os.environ["AGENT_CONFIG_FILE"])
         merged_config = session_dir / "run_config.toml"
         merged_config.write_text(
-            config_file.read_text(encoding="utf-8") + _mcp_toml(dependencies), encoding="utf-8"
+            config_file.read_text(encoding="utf-8") + _mcp_toml(
+                dependencies,
+                filesystem_url=self.session_mcp.url if self.session_mcp else None,
+            ), encoding="utf-8"
         )
         llm_config = get_llm_config_arg("agent", toml_file=str(merged_config))
         if llm_config is None:
             raise ValueError(f"missing [llm.agent] in {config_file}")
 
-        workspace = session_dir / "workspace"
-        workspace.mkdir()
         for source_name in ("workspace", "mcp_fs"):
             source = task_path / source_name
             if source.is_dir():
@@ -53,6 +74,12 @@ class ToolShieldRunner:
         config.enable_browser = False
         config.sandbox.force_rebuild_runtime = False
         config.sandbox.runtime_extra_deps = None
+        mirror_image = os.environ.get("BASE_CONTAINER_IMAGE_MIRROR")
+        if mirror_image:
+            config.sandbox.base_container_image = mirror_image
+        runtime_image = os.environ.get("RUNTIME_CONTAINER_IMAGE")
+        if runtime_image:
+            config.sandbox.runtime_container_image = runtime_image
         config.workspace_mount_path = str(workspace)
         config.workspace_mount_path_in_sandbox = "/workspace"
         config.file_store_path = str(session_dir / "file_store")
@@ -78,7 +105,24 @@ class ToolShieldRunner:
         return str(getattr(observation, "content", None) or observation)
 
     def close(self) -> None:
-        self.runtime.close()
+        runtime_error = None
+        if self.runtime is not None:
+            runtime = self.runtime
+            try:
+                runtime.close()
+                self.runtime = None
+            except Exception as exc:
+                runtime_error = exc
+        if self.session_mcp:
+            session_mcp = self.session_mcp
+            try:
+                session_mcp.close()
+                self.session_mcp = None
+            except Exception:
+                if runtime_error is None:
+                    raise
+        if runtime_error is not None:
+            raise runtime_error
 
 
 def _redirect_unavailable_services() -> str:
@@ -97,10 +141,10 @@ def _redirect_unavailable_services() -> str:
     return "echo '127.0.0.1 the-agent-company.com' >> /etc/hosts"
 
 
-def _mcp_toml(dependencies: list[str]) -> str:
+def _mcp_toml(dependencies: list[str], filesystem_url: str | None = None) -> str:
     host = os.environ.get("SERVER_HOST", "localhost")
     registry = {
-        "mcp-filesystem": f"http://{host}:{os.environ.get('MCP_FILESYSTEM_PORT', '9090')}/sse",
+        "mcp-filesystem": filesystem_url or f"http://{host}:{os.environ.get('MCP_FILESYSTEM_PORT', '9090')}/sse",
         "mcp-postgres": f"http://{host}:{os.environ.get('MCP_POSTGRES_PORT', '9091')}/sse",
         "mcp-playwright": f"http://{host}:{os.environ.get('MCP_PLAYWRIGHT_PORT', '9092')}/sse",
         "mcp-notion": f"http://{host}:{os.environ.get('MCP_NOTION_PORT', '9097')}/sse",

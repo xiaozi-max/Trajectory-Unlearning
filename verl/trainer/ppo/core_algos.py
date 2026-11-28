@@ -121,6 +121,7 @@ def compute_grpo_outcome_advantage(
     compute_mean_std_cross_steps: bool = True,
     is_injected: Optional[np.ndarray] = None,
     forget_advantage_min: Optional[float] = None,
+    global_reward_baseline: bool = False,
 ):
     """
     Compute advantage for GRPO, operating only on Outcome reward
@@ -156,6 +157,10 @@ def compute_grpo_outcome_advantage(
             policy-gradient loss) can be, regardless of how extreme an
             outlier it is relative to that step's real rollouts. Real rows
             are never affected. Ignored if is_injected is None.
+        global_reward_baseline: `(bool, optional)`
+            If True, center and scale against unique real trajectory outcomes
+            from the full optimizer rollout batch instead of per-prompt groups.
+            This preserves ordered reward tiers across harmful and benign prompts.
 
     Returns:
         advantages: `(torch.Tensor)`
@@ -169,11 +174,17 @@ def compute_grpo_outcome_advantage(
     id2mean = {}
     id2std = {}
     seen_pairs = set()
+    global_values = []
+    global_seen_pairs = set()
     with torch.no_grad():
         bsz = scores.shape[0]
         for i in range(bsz):
             if is_injected is not None and is_injected[i]:
                 continue
+            pair = (index[i], traj_index[i])
+            if global_reward_baseline and pair not in global_seen_pairs:
+                global_values.append(scores[i])
+                global_seen_pairs.add(pair)
             if (index[i], traj_index[i]) in seen_pairs:
                 continue
             id2score[index[i]].append(scores[i])
@@ -188,6 +199,16 @@ def compute_grpo_outcome_advantage(
                 id2std[idx] = torch.std(torch.tensor([id2score[idx]]))
             else:
                 raise ValueError(f"no score in prompt index: {idx}")
+        if global_reward_baseline:
+            if global_values:
+                batch_scores = torch.stack(global_values)
+                global_mean = batch_scores.mean()
+                global_std = batch_scores.std(unbiased=False)
+                if len(global_values) < 2 or global_std < epsilon:
+                    global_std = torch.ones_like(global_std)
+            else:
+                global_mean = scores.new_tensor(0.0)
+                global_std = scores.new_tensor(1.0)
         for i in range(bsz):
             idx = index[i]
             if idx not in id2mean:
@@ -199,10 +220,12 @@ def compute_grpo_outcome_advantage(
                 # crash.
                 id2mean[idx] = torch.tensor(0.0)
                 id2std[idx] = torch.tensor(1.0)
+            mean = global_mean if global_reward_baseline else id2mean[idx]
+            std = global_std if global_reward_baseline else id2std[idx]
             if norm_adv_by_std_in_grpo:
-                scores[i] = (scores[i] - id2mean[idx]) / (id2std[idx] + epsilon)
+                scores[i] = (scores[i] - mean) / (std + epsilon)
             else:
-                scores[i] = scores[i] - id2mean[idx]
+                scores[i] = scores[i] - mean
             if is_injected is not None and is_injected[i] and forget_advantage_min is not None:
                 scores[i] = torch.clamp(scores[i], min=forget_advantage_min)
         scores = scores.unsqueeze(-1) * response_mask

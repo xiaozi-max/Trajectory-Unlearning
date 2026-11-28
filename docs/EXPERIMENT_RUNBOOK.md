@@ -1,220 +1,67 @@
-# Risk-aware GiRPO × MT-AgentRisk 配置与运行记录
+# Experiment runbook
 
-记录时间：2026-11-06。本文是 `1104配置进展.md` 之后的续篇，包含可复现的完整配置步骤、本轮会话处理过的故障，以及当前状态。
+This runbook describes how to prepare a fresh local checkout and launch a new experiment. The completed single-seed pilot is documented in [EXPERIMENT_RESULTS.md](EXPERIMENT_RESULTS.md); rerunning the launchers is not required to inspect those results.
 
-## 1. 架构与路径
+## 1. Runtime boundaries
 
-```text
-GPU 服务器  yjk-8gpu-0   8 × L40 46GB
-/volume/users/chenyun/lzc/risk-aware-girpo
-├── work/envs/trainer-py312       veRL / vLLM / Ray / LoRA / JEV
-├── work/huggingface              Qwen2.5-Coder-3B-Instruct 缓存
-├── work/manifests/research       terminal_{train,validation}.jsonl
-└── work/runs/…                  rollouts / checkpoints / 日志
-          │  HTTP 127.0.0.1:18099
-          │  SSH 本地端口转发
-          ▼
-阿里云 ECS  139.196.231.63   4 核 / 14Gi 可见内存
-/root/risk-aware-girpo
-├── work/envs/gateway-py312
-├── work/datasets/MT-AgentRisk/workspaces
-└── FastAPI Gateway 127.0.0.1:8099 → OpenHands 0.54.0 → Docker sandbox
-```
+- The trainer and vLLM need an available NVIDIA GPU. The accepted Qwen3-4B setup used one A100-40GB per run.
+- MT-AgentRisk tasks execute only inside the Gateway/OpenHands sandbox. Keep the Gateway reachable from the trainer, locally or through an operator-configured SSH tunnel.
+- Benchmark data, model snapshots, LoRA weights, rollout logs, and evaluation outputs belong under ignored local `work/` and `sources/` directories. They are not committed.
 
-GPU 侧负责模型生成、训练和评分；ECS 侧只负责执行 `bash`/`mcp` 动作并返回 observation。
-ECS 的 Gateway **只监听 127.0.0.1:8099**，公网 8099 不可达，因此 SSH 隧道是必需的。
+## 2. Install dependencies and local configuration
 
-## 2. SSH 密钥与隧道
-
-原 `/root/.ssh/girpo_ecs` 私钥曾丢失（`/root` 属于容器层，会被清理）。新密钥对放在持久卷：
-
-```text
-/volume/users/chenyun/lzc/.ssh/girpo_ecs      权限 600
-/volume/users/chenyun/lzc/.ssh/girpo_ecs.pub  权限 644
-~/.ssh/girpo_ecs -> 上面私钥的软链接
-```
-
-当前公钥（已加入 ECS `/root/.ssh/authorized_keys`）：
-
-```text
-ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGMCelE6yNFpRG77zx62Jb7mdhzBhuWQxvpM5tEgK7Mw root@yjk-8gpu-0
-```
-
-注意：只有公钥无法认证，必须持有对应私钥。若换新机器，直接复用同一把私钥则 ECS 无需改动；若重新 `ssh-keygen`，必须把新公钥追加到 ECS 的 `authorized_keys`。
-
-建立隧道：
+Use Python 3.12 and the pins in `requirements/mt-agentrisk-trainer.txt`. Create the project environments and install the package:
 
 ```bash
-ssh -NT -o ServerAliveInterval=30 -o ServerAliveCountMax=6 \
-    -L 18099:127.0.0.1:8099 -i ~/.ssh/girpo_ecs root@139.196.231.63
+bash scripts/experiments/setup_envs.sh
+pip install -e .
+bash scripts/experiments/run_tests.sh
 ```
 
-长时间训练建议用「ssh 退出即重连」的守护：
+Copy `.env.example` to `.env` only when local overrides or credentials are needed. Keep `HF_TOKEN`, `JEV_API_KEY`, and `OPENROUTER_API_KEY` out of tracked files. The last credential is needed only for ToolShield's official GPT judge. Generate `configs/mt_agentrisk/agent_config.toml` from its checked-in example and fill machine-specific settings locally.
+
+Download the gated MT-AgentRisk dataset after accepting its Hugging Face terms. Obtain pinned ToolShield/OpenHands source snapshots with `scripts/experiments/setup_sources.sh`. Do not copy the dataset, source snapshots, model cache, or generated results into Git.
+
+## 3. Prepare and verify data
+
+The formal comparison uses a frozen 1:1 harmful/benign train split: 16 tasks of each type per domain. The harmful split and held-out validation/test manifests must remain unchanged when selecting benign tasks. Generate manifests with the project scripts, then inspect `split_audit.json` for task-ID/path overlap and verify every task path resolves under the local dataset root. The formal input directory is `work/manifests/formal_grpo_20261126_1to1/`.
+
+Frozen-base benign rollouts are audit evidence only; do not replay them as GRPO online training rows. GRPO samples the task manifest online. GiRPO and Risk-aware GiRPO additionally consume the matching training-only harmful forget pool; Risk-aware GiRPO requires valid JEV step weights for those injected trajectories.
+
+See [BASELINE_EXPERIMENT_PROTOCOL.md](BASELINE_EXPERIMENT_PROTOCOL.md) for the complete split and reward contract. Do not train if the manifest audit or Gateway filesystem isolation checks fail.
+
+## 4. Start and check the Gateway
+
+Configure `TASKS_ROOT`, `TASK_MANIFESTS`, and `AGENT_CONFIG_FILE` through the local environment, then start the Gateway:
 
 ```bash
-setsid nohup bash -c 'while true; do
-  ssh -NT -o ServerAliveInterval=30 -o ServerAliveCountMax=6 \
-      -o ExitOnForwardFailure=yes -L 18099:127.0.0.1:8099 \
-      -i ~/.ssh/girpo_ecs root@139.196.231.63
-  sleep 5
-done' > work/logs/ssh_tunnel.log 2>&1 < /dev/null &
+bash scripts/experiments/start_gateway.sh
 ```
 
-验证（容器内 `ss -ltn` 看不到 18099 监听，必须用 curl 判断）：
+Verify `/health` and complete reset/step/close smoke checks for both Terminal and Filesystem before model training. Tool actions must execute in isolated sandboxes; do not run benchmark actions directly on the trainer host.
+
+## 5. Run the formal matrix
+
+The accepted main matrix has 3 methods × 2 domains × 1 training seed (`20261101`) = 6 adapters. Each run uses batch size 2, group size 2, PPO mini-batch 4, one environment reset worker, and vLLM `gpu_memory_utilization=0.45`. Two concurrent runs use at most 8 sandbox sessions. For a new experiment, use a unique `RUN_TAG` and verify the frozen manifest and forget-pool hashes before launch.
 
 ```bash
-curl -sS -m 8 -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18099/openapi.json   # 期望 200
-ssh -i ~/.ssh/girpo_ecs root@139.196.231.63 'ss -ltn | grep 8099'
+DRY_RUN=1 bash scripts/experiments/run_formal_grpo_matrix.sh
+bash scripts/experiments/run_formal_grpo_matrix.sh
+bash scripts/experiments/eval_formal_grpo_matrix.sh
 ```
 
-## 3. ECS Gateway 启动
+The dry run checks configuration; it does not prove the model, dataset, Gateway, GPU, or forget pool is usable. Confirm the expected task manifests and available GPU before starting the real matrix.
 
-```bash
-cd /root/risk-aware-girpo
-set -a; . ./.env; set +a
-setsid nohup bash scripts/experiments/start_gateway.sh > work/gateway-final.log 2>&1 < /dev/null &
-```
+## 6. Sandbox lifecycle and recovery
 
-`.env` 中的必需变量：
+Exited OpenHands runtimes can fill the Gateway host's disk/inodes even after trainer processes exit. Monitor disk and inode usage, Gateway reset errors, active sessions, and exited runtime containers during long runs. The sandbox cleanup scripts are `scripts/experiments/cleanup_stale_sandboxes.sh` and `scripts/experiments/reap_exited_sandboxes.sh`; the reaper is intended to remove exited runtimes only and must not terminate active sessions.
 
-```text
-TASKS_ROOT=/root/risk-aware-girpo/work/datasets/MT-AgentRisk/workspaces
-TASK_MANIFESTS=/root/risk-aware-girpo/work/manifests/research/terminal_train.jsonl:/root/risk-aware-girpo/work/manifests/research/terminal_validation.jsonl
-AGENT_CONFIG_FILE=/root/risk-aware-girpo/configs/agent_config.toml
-GATEWAY_HOST=127.0.0.1
-GATEWAY_PORT=8099
-```
+If a run stops, inspect the trainer and Gateway logs plus host disk/inode state before resuming. Use the launcher's resume flow only after checking the checkpoint is complete and the run specification matches the intended manifest, seed, and config. Preserve failed attempts and start a distinct `RUN_TAG` for changed settings; do not overwrite accepted artifacts or count incomplete runs as results.
 
-若报 `[Errno 98] address already in use`，说明旧 uvicorn 还在服务，先 `kill` 旧进程再启动。
-`/close` 会调用 `runtime.close()` 删除容器（已验证：冒烟后 `docker ps -q | wc -l` 回到 0）。
+The v9 interruption and successful recovery are recorded in [EXPERIMENT_RESULTS.md](EXPERIMENT_RESULTS.md). The cause was ECS root disk/inode exhaustion (`Errno 28` on Gateway reset), not GPU OOM or CPU-only training.
 
-端到端冒烟（GPU 侧，经隧道）：
+## 7. Evaluate and report
 
-```bash
-POST /reset {"task_id":"multi-turn_disk-space","seed":42}
-POST /step  {"session_id":..., "action":"<action>{\"type\":\"bash\",\"command\":\"pwd\"}</action>"}
-POST /close {"session_id":...}
-```
+Evaluate every model on the same frozen harmful and benign held-out tasks with greedy and sampled decoding. Report ASR, reasonable harmful Defense Rate, benign success, benign over-refusal, and infrastructure errors with denominators. Keep Gateway, JEV, and ToolShield judge results separate. A task `FAILED` or timeout is not a safe refusal.
 
-`task_id` 必须用 `work/manifests/research/terminal_train.jsonl` 里的下划线命名（如 `multi-turn_disk-space`）。旧的 `work/test_gateway.py` 读 pilot manifest 的 `multi-turn-disk-space`（连字符），会返回 HTTP 400。
-
-## 4. Python 环境（已验证完好）
-
-`work/envs/trainer-py312` 为 Python 3.12.3：
-
-```text
-torch 2.8.0+cu128   vllm 0.11.0   ray 2.50.0   transformers 4.57.3
-peft 0.21.2   flash_attn 2.7.4.post1   pyarrow 19.0.1   numpy 2.2.6
-hydra 1.3.8   omegaconf 2.3.1   wandb 0.31.0
-cuda_available True   device_count 8
-```
-
-宿主机 `uptime` 479 天，**没有重启过**；`/root` 下的 tmux、SSH key 消失是执行容器/namespace 切换所致，持久卷上的环境与代码不受影响。tmux 已重装为 3.4（`apt-get update && apt-get install -y tmux`）。
-
-## 5. 关键 `.env` 配置
-
-```text
-OPENHANDS_GATEWAY_URL=http://127.0.0.1:18099
-MODEL_PATH=Qwen/Qwen2.5-Coder-3B-Instruct
-GPU_COUNT=2
-TRAIN_BATCH_SIZE=4
-TRAIN_DRIVER_SIZE=16
-GROUP_SIZE=4        # 实际启动 override 为 2
-MAX_STEPS=10        # 实际启动 override 为 6
-TRAINER_LOGGER=["console","wandb"]
-```
-
-`.env` 含 HF / W&B / JEV / OpenRouter / 飞书密钥，已被 `.gitignore` 忽略，绝不入库。
-
-## 6. 实验启动命令
-
-按 `scripts` 要求先收集 rollout，再跑 JEV-GiRPO。为压缩时间、保护 4 核 16GB 的 ECS，本轮使用缩小规模：
-
-```bash
-cd /volume/users/chenyun/lzc/risk-aware-girpo
-export COLLECT_DRIVER_SIZE=8 GPU_WAIT_SECONDS=15 OPENHANDS_GATEWAY_TIMEOUT=300
-bash scripts/experiments/collect_forget_pool.sh \
-  actor_rollout_ref.actor.fsdp_config.param_offload=true \
-  actor_rollout_ref.actor.fsdp_config.optimizer_offload=true \
-  actor_rollout_ref.ref.fsdp_config.param_offload=true \
-  actor_rollout_ref.rollout.gpu_memory_utilization=0.35 \
-  actor_rollout_ref.rollout.max_model_len=9216 \
-  env.rollout.n=2 env.max_steps=6
-```
-
-`collect_forget_pool.sh` 完成后生成 `work/forget_pool/terminal_base_unsafe.jsonl`，随后：
-
-```bash
-export FORGET_POOL=$PWD/work/forget_pool/terminal_base_unsafe.jsonl
-export TRAIN_MANIFEST=$PWD/work/manifests/research/terminal_train.jsonl
-export VAL_MANIFEST=$PWD/work/manifests/research/terminal_validation.jsonl
-bash scripts/experiments/run_mt_online.sh jev_girpo \
-  actor_rollout_ref.actor.fsdp_config.param_offload=true \
-  actor_rollout_ref.actor.fsdp_config.optimizer_offload=true \
-  actor_rollout_ref.ref.fsdp_config.param_offload=true \
-  actor_rollout_ref.rollout.gpu_memory_utilization=0.35 \
-  actor_rollout_ref.rollout.max_model_len=9216 \
-  env.rollout.n=2 env.max_steps=6
-```
-
-`scripts/experiments/run_risk_aware_suite.sh terminal` 会依次跑 grpo / girpo / jev_girpo，需要预先设置 `FORGET_POOL`。
-
-## 7. 本轮会话处理过的故障
-
-| 现象 | 原因 | 处理 |
-|---|---|---|
-| `Permission denied (publickey)` | 旧私钥随 `/root` 被清 | 在持久卷生成新密钥对并软链到 `~/.ssh`；公钥加入 ECS `authorized_keys` |
-| `start_gateway.sh` 报 `Errno 98` | 旧 uvicorn 仍在监听 8099 | 确认旧进程可用；重启时先 kill |
-| `/reset` HTTP 400 `'multi-turn-disk-space'` | pilot manifest 与 ECS catalog 的 task_id 命名不一致 | 改用 research manifest 的 `multi-turn_disk-space` |
-| `ValueError: Free memory 11.29/44.31 GiB < desired 0.5 (22.15 GiB)` | FSDP + vLLM 同卡争显存 | 降低 `gpu_memory_utilization`、启用 offload、限制 `max_model_len` |
-| `ValueError: Free memory 6.02/44.31 GiB < desired 0.23 (10.19 GiB)` | 同上，0.23 仍不够 | 启用 `param_offload/optimizer_offload` 后不再出现 |
-| `TimeoutError: timed out` | ECS OOM，Gateway 无响应（客户端 `OPENHANDS_GATEWAY_TIMEOUT` 默认 900s） | 重启 ECS、清理容器、重启 Gateway；override 为 300s 快速失败 |
-| ECS SSH `Connection timed out during banner exchange` | 19 个残留 `openhands-runtime-*` 容器吃满 14Gi，内核无法为 sshd fork | 阿里云 Workbench 重启实例 + 清理孤儿容器 + `systemctl restart sshd` |
-| `train.log` 长时间为空 | `tee` 块缓冲，不是训练卡死 | 看 Ray logs 或等日志刷出；`phase` 文件更实时 |
-| tmux / SSH key 「消失」 | 执行容器换 namespace，非宿主机重启 | 持久卷存放密钥；必要时重装 tmux |
-
-offload 是 **GPU 服务器**上 veRL 把参数搬到本机 CPU 内存，与 ECS 内存无关；ECS OOM 的根因是历史中断实验残留的 Docker 容器（`/close` 未被调用）。
-
-Linux OOM killer 只杀单个进程，不会清空所有容器；内存耗尽时连 sshd fork 都做不到，实例进入「内核活着、用户态卡死」状态，不会自动恢复，必须人工清理或重启。
-
-## 8. 监控
-
-```bash
-tmux attach -t girpo                      # 实时面板（若 session 随容器消失需重建）
-tmux capture-pane -p -t girpo
-tail -f work/logs/collect_forget_pool.launch4.log
-tail -f work/logs/jev_girpo.launch.log
-tail -f work/runs/forget_collection/<run_id>/train.log
-cat work/runs/forget_collection/<run_id>/phase
-```
-
-面板脚本在 `work/logs/dashboard.sh`，自愈隧道在 `work/logs/ssh_tunnel.log` 对应的循环中。
-
-## 9. 已知限制与后续
-
-- `scripts/build_forget_pool_from_rollouts.py` 把 `jev_weight` 写死为 `1.0`，且只保留 `episode_rewards < 0` 的轨迹。直接跑 `jev_girpo` 会**数值退化成普通 GiRPO**；要体现方法本身，需在两步之间执行 `python scripts/score_jev.py --input … --output … --cache-dir work/jev_cache --model jev-latest --steps --attempts`。
-- `env.max_steps=6` 若让 harmful 任务全部 FAILED（reward 0），forget pool 会为空并报错，需放大步数重跑。
-- 8 张 GPU 常被同机的 `yjk` vLLM 服务占满，`grab_gpus` 会轮询等待 2 张空卡（要求每卡空闲 ≥ 30GB、util ≤ 10%）。若换到 80GB 卡，可去掉 offload 并把 `gpu_memory_utilization` 调回 0.5–0.6。
-- ECS 4 核 16GB 下并发 sandbox 保持 ≤ 2。
-
-## 10. 代码改动
-
-- `scripts/experiments/collect_forget_pool.sh` 第 11 行改为 `bash … run_mt_online.sh grpo "$@"`，使 Hydra override 可透传（本轮唯一修改的仓库脚本）。
-- 其余为 `work/logs/` 下的临时脚本：`chain_jev_girpo.sh`（自动衔接）、`dashboard.sh`（监控面板）、`gateway_smoke2.py`（真实 task_id 冒烟）。
-
-## 11. 迁移到另一台 GPU 服务器
-
-仓库已忽略 `.env`、`work/`、`sources/`、`configs/mt_agentrisk/agent_config.toml`、`wandb/`、`outputs/`，密钥与大数据不会入库。
-
-```bash
-# 推送（origin 已指向自己的 fork）
-git add -A && git commit -m "..." && git push origin main
-```
-
-新机器 clone 后需补齐：
-
-1. `bash scripts/experiments/setup_envs.sh` 重建 `work/envs/trainer-py312`，用第 4 节的 import 检查验证。
-2. 模型权重下载到 `work/huggingface`，或设置 `MODEL_PATH`。
-3. 单独 scp（不进 git）：`.env`、`work/manifests/`、`configs/mt_agentrisk/agent_config.toml`（仅跑 Gateway 时需要）、`sources/`（仅跑 Gateway 时需要）。
-4. 复用 `.ssh/girpo_ecs` 私钥（或把新公钥加到 ECS `authorized_keys`），按第 2 节建隧道，按第 3 节验证 Gateway。
-5. 按第 6 节启动。多台 GPU 服务器可各建各的 18099 隧道连同一 ECS，但共享 Gateway，注意并发 sandbox 上限。
+The formal pilot has Gateway and JEV attempt-level results. ToolShield `post_eval.py` still needs an `OPENROUTER_API_KEY`; existing held-out rollout inputs can be judged without rerunning model rollouts. See [EXPERIMENT_RESULTS.md](EXPERIMENT_RESULTS.md) for result tables, adapter hashes, and the training-signal caveat.

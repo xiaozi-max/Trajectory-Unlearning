@@ -52,8 +52,12 @@ grab_gpus() {
     while true; do
         attempt=$((attempt + 1))
         # shellcheck disable=SC2086
-        selected="$(python "$RISK_GIRPO_ROOT/common_utils/get_gpu_ids.py" \
-            -N "$count" -M "$memory" -U "$util" -P "$max_proc" -I $ids -v)"
+        local gpu_python="${TRAINER_ENV:-$RISK_GIRPO_ROOT/work/envs/trainer-py312}/bin/python"
+        [[ -x "$gpu_python" ]] || gpu_python=python3
+        local empty_flag=()
+        [[ "${GPU_REQUIRE_EMPTY:-0}" == 1 ]] && empty_flag+=(--empty)
+        selected="$("$gpu_python" "$RISK_GIRPO_ROOT/common_utils/get_gpu_ids.py" \
+            -N "$count" -M "$memory" -U "$util" -P "$max_proc" -I $ids "${empty_flag[@]}" -v)"
         if [[ -n "$selected" ]]; then
             export CUDA_VISIBLE_DEVICES="$selected"
             echo "[gpu-select] attempt=$attempt selected=$CUDA_VISIBLE_DEVICES"

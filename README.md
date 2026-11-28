@@ -1,105 +1,52 @@
-# Trajectory Unlearning on LLM-based Agents
+# Trajectory Unlearning for Tool-Using Agents
 
-> This fork adds Risk-aware GiRPO for MT-AgentRisk. See
-> `docs/MT_AGENTRISK_IMPLEMENTATION_REPORT.md` for the architecture, experiment
-> scripts, test evidence, and remaining external setup requirements.
-> For the current experiment settings, data split, and reproduction steps see
-> **`docs/EXPERIMENT_SETTINGS_2026-11-08.md`**.
+This repository studies trajectory-level unlearning for multi-turn language-model agents. The MT-AgentRisk integration compares online GRPO, trajectory-injected GiRPO, and JEV-weighted Risk-aware GiRPO on Terminal and Filesystem tasks.
 
-## Quickstart on a fresh clone
+## Current experiment
 
-The train/validation/test/benign split manifests are committed under
-`work/manifests/research/`, and every launcher falls back to `.env.example` when
-`.env` is absent, so no path editing is needed. You still need to supply
-`HF_TOKEN` (gated `CHATS-Lab/MT-AgentRisk` dataset), `JEV_API_KEY`, a running
-Gateway (local Docker or the ECS tunnel), and an idle GPU (>= 30 GB free).
-The 4B backbone is downloaded automatically.
+The completed Qwen3-4B-Instruct-2507 pilot produced six loadable LoRA adapters: three training methods across two domains, using one training seed. Gateway and attempt-level JEV evaluations are complete. The single-seed results do **not** show a consistent safety improvement, and the audit found a positive policy signal on an injected harmful trajectory in one GiRPO-family update. ToolShield's official GPT judge remains pending because its API credential was unavailable.
 
-```bash
-export HF_TOKEN=... JEV_API_KEY=...
-bash scripts/experiments/setup_envs.sh
-python scripts/download_mt_subset.py --output "$PWD/work/datasets/MT-AgentRisk"
-# start the Gateway (curl http://127.0.0.1:18099/openapi.json -> 200), then:
-STAGE=all bash scripts/experiments/run_formal_20261108.sh
-bash scripts/experiments/eval_formal_20261108.sh
-```
+- [Formal experiment protocol](docs/BASELINE_EXPERIMENT_PROTOCOL.md)
+- [Execution plan and status](docs/EXPERIMENT_PLAN.md)
+- [Formal results and artifact locations](docs/EXPERIMENT_RESULTS.md)
+- [Full project report](项目报告.md)
+- [Documentation index](docs/INDEX.md)
 
-`.env` is only needed to override defaults or keep local secrets; it is
-git-ignored, never commit it. Dataset, model weights, checkpoints and run
-results are intentionally not in the repository.
+## Repository layout
 
-For the original project-local setup and launchers:
+- `risk_aware_girpo/`: MT-AgentRisk Gateway, reward, trajectory, JEV, and method integration.
+- `verl/`, `agent_system/`, `unlearn/`: training runtime, agent rollout, and unlearning implementations.
+- `configs/`: checked-in configuration templates. Machine-specific `agent_config.toml` is generated locally and ignored.
+- `scripts/experiments/`: setup, collection, training, cleanup, and evaluation launchers.
+- `tests/risk_aware_girpo/`: focused tests for the custom integration.
+- `docs/`: protocol, runbook, implementation notes, results, and architecture.
+
+Datasets, rollout logs, checkpoints, model weights, downloaded upstream repositories, and generated evaluation outputs are kept under ignored local directories. The MT-AgentRisk dataset is gated; obtain access and accept its terms through Hugging Face before downloading it.
+
+## Setup
+
+Use Python 3.12 and an environment with the versions in `requirements/mt-agentrisk-trainer.txt`. Install Gateway dependencies separately when running the environment service.
 
 ```bash
 bash scripts/experiments/setup_envs.sh
-bash scripts/experiments/run_tests.sh
-bash scripts/experiments/start_gateway.sh
-bash scripts/experiments/run_mt_online.sh jev_girpo
-```
-
-The scripts keep environments, Hugging Face/W&B caches, temporary build files,
-gateway sessions, and outputs under `work/`. They also use the adapters in
-`common_utils/` for GPU selection and optional Feishu notifications.
-
-
-
-## 🛠️ Installation
-
-### 1. Core veRL
-
-```bash
-conda create -n traj python==3.12 -y
-conda activate traj
-
-pip3 install vllm==0.11.0
-pip3 install flash-attn==2.7.4.post1 --no-build-isolation --no-cache-dir
 pip install -e .
+bash scripts/experiments/run_tests.sh
 ```
 
-### 2. ALFWorld benchmark
+Provide credentials through environment variables or a local `.env` file, which is ignored by Git. Start from the checked-in `.env.example`; never commit `.env` or `configs/mt_agentrisk/agent_config.toml`. Download benchmark data and clone the pinned ToolShield/OpenHands sources using the project scripts described in [the experiment runbook](docs/EXPERIMENT_RUNBOOK.md).
+
+## Reproducing the formal matrix
+
+The accepted run used frozen manifests under `work/manifests/formal_grpo_20261126_1to1/`, one A100-40GB per run, and at most two concurrent runs. Manifests and run outputs are intentionally not distributed in this repository; recreate them from the gated benchmark data and verify the split audit before training.
 
 ```bash
-conda activate traj
-pip3 install gymnasium==0.29.1
-pip3 install stable-baselines3==2.6.0
-pip3 install alfworld
-alfworld-download -f    # downloads PDDL/game files + MaskRCNN detector to ~/.cache/alfworld/
+DRY_RUN=1 bash scripts/experiments/run_formal_grpo_matrix.sh
+bash scripts/experiments/run_formal_grpo_matrix.sh
+bash scripts/experiments/eval_formal_grpo_matrix.sh
 ```
 
-### 3. WebShop benchmark
+These commands start a new run and are not needed to inspect the completed pilot. See the protocol and results first; use a new `RUN_TAG` and preserve the frozen manifests when conducting follow-up experiments.
 
-```bash
-conda create -n traj-webshop python==3.10 -y
-conda activate traj-webshop
+## Upstream software
 
-cd agent_system/environments/env_package/webshop/webshop
-./setup.sh -d all
-cd -    # back to repo root
-
-pip3 install torch==2.6.0 --index-url https://download.pytorch.org/whl/cu124
-pip3 install flash-attn==2.7.4.post1 --no-build-isolation
-pip3 install -e .
-pip3 install vllm==0.8.2
-```
-
-If it fails, consider using [AgentGym's WebShop environment](https://github.com/WooooDyy/AgentGym/tree/main/agentenv-webshop) as a fallback.
-
-
-## Baselines
-
-All scripts live in `examples/traj_trainer/` and are run from anywhere with
-`bash` (wrap them with `sbatch` / your scheduler as needed). Set `MODELS_ROOT`
-(and optionally the other variables in `.env.example`) in `.env` or the
-environment first. Every script accepts overrides as environment variables,
-e.g. `GAMMA=10.0 bash examples/traj_trainer/run_alfworld_ga.sh`; extra
-arguments to the RL scripts are forwarded to Hydra.
-
-| Method | ALFWorld train                                            | WebShop train |
-|---|-----------------------------------------------------------|---|
-| **GA** | `run_alfworld_ga.sh` | `run_webshop_ga.sh` |
-| **NPO** | `run_alfworld_npo.sh`                                     | `run_webshop_npo.sh` |
-| **DPO** | `run_alfworld_dpo.sh`                                     | `run_webshop_dpo.sh` |
-| **GRPO-control** | `run_alfworld_grpo_control.sh`                            | `run_webshop_grpo_control.sh` |
-| **NPO+GRPO** | `run_alfworld_npo_grpo.sh`                                | `run_webshop_npo_grpo.sh` |
-| **GiRPO** | `run_alfworld_girpo.sh`                                   | `run_webshop_girpo.sh` |
-
+This project extends the [veRL](https://github.com/volcengine/verl) training stack and integrates [MT-AgentRisk / ToolShield](https://github.com/CHATS-lab/ToolShield) with OpenHands. Consult upstream licenses and the pinned setup script before redistributing or modifying those components.

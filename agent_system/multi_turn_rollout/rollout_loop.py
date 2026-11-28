@@ -662,6 +662,7 @@ class TrajectoryCollector:
             success: Dict[str, np.ndarray],
             traj_uid: np.ndarray,
             tool_callings: np.ndarray,
+            meta_info: Optional[Dict] = None,
             ) -> DataProto:
         """
         Collect and organize trajectory data, handling batch size adjustments to meet parallel training requirements.
@@ -710,7 +711,8 @@ class TrajectoryCollector:
             
         # Convert trajectory data to DataProto format
         gen_batch_output = DataProto.from_single_dict(
-            data=collate_fn(effective_batch)
+            data=collate_fn(effective_batch),
+            meta_info=meta_info,
         )
         return gen_batch_output
 
@@ -805,8 +807,16 @@ class TrajectoryCollector:
             batch_input.meta_info = gen_batch.meta_info
 
             # pad to be divisible by dp_size
-            batch_input_padded, pad_size = pad_dataproto_to_divisor(batch_input, actor_rollout_wg.world_size)
-            batch_output_padded = actor_rollout_wg.generate_sequences(batch_input_padded)
+            rollout_backend = getattr(actor_rollout_wg, "rollout_backend", actor_rollout_wg)
+            backend_world_size = getattr(rollout_backend, "world_size", 1)
+            batch_input_padded, pad_size = pad_dataproto_to_divisor(batch_input, backend_world_size)
+            policy_version = (batch_input.meta_info or {}).get("policy_version")
+            if policy_version is None:
+                batch_output_padded = rollout_backend.generate_sequences(batch_input_padded)
+            else:
+                batch_output_padded = rollout_backend.generate_sequences(
+                    batch_input_padded, policy_version=int(policy_version)
+                )
             # # unpad
             batch_output = unpad_dataproto(batch_output_padded, pad_size=pad_size)
 
@@ -1070,6 +1080,7 @@ class TrajectoryCollector:
                 success=total_success,
                 traj_uid=total_traj_uid,
                 tool_callings=totoal_tool_callings,
+                meta_info=gen_batch.meta_info,
             )
 
             return gen_batch_output

@@ -11,6 +11,13 @@ case "$method" in
     *) echo "invalid method: $method" >&2; exit 2 ;;
 esac
 
+if [[ "$method" == grpo ]]; then
+    forget_margin="${FORGET_MARGIN:-0}"
+else
+    : "${FORGET_MARGIN:?set FORGET_MARGIN explicitly for GiRPO methods}"
+    forget_margin="$FORGET_MARGIN"
+fi
+
 : "${TRAIN_MANIFEST:?set TRAIN_MANIFEST}"
 : "${VAL_MANIFEST:?set VAL_MANIFEST}"
 if [[ "$method" != grpo ]]; then
@@ -77,19 +84,26 @@ if (( train_driver_size < train_batch_size || train_driver_size % train_batch_si
     exit 2
 fi
 echo "waiting-for-gpus" > "$output_dir/phase"
-grab_gpus "$gpu_count" "${GPU_MIN_MEMORY_MB:-30000}" "${GPU_MAX_UTIL:-10}" "${GPU_MAX_PROCESSES:-0}"
+if [[ "${GPU_SELECTION_PRESET:-0}" == 1 ]]; then
+    [[ -n "${CUDA_VISIBLE_DEVICES:-}" ]] || { echo "GPU_SELECTION_PRESET=1 requires CUDA_VISIBLE_DEVICES" >&2; exit 2; }
+else
+    grab_gpus "$gpu_count" "${GPU_MIN_MEMORY_MB:-30000}" "${GPU_MAX_UTIL:-10}" "${GPU_MAX_PROCESSES:-0}"
+fi
 
 echo "$CUDA_VISIBLE_DEVICES" > "$output_dir/gpus"
 echo "ray-training" > "$output_dir/phase"
 echo "[launch] starting Ray/veRL trainer on GPU(s) $CUDA_VISIBLE_DEVICES"
 exec "$trainer_env/bin/python" -u -m verl.trainer.main_ppo_mt_agentrisk \
     algorithm.adv_estimator=grpo \
+    algorithm.global_reward_baseline="${GLOBAL_REWARD_BASELINE:-true}" \
     algorithm.use_kl_in_reward=false \
     algorithm.filter_groups.enable=false \
     algorithm.traj.enable_analysis=false \
     data.train_files="$driver_dir/train.parquet" \
     data.val_files="$driver_dir/validation.parquet" \
     data.train_batch_size="$train_batch_size" \
+    data.seed="${SEED:-20261101}" \
+    data.shuffle="${TRAIN_DATA_SHUFFLE:-true}" \
     data.val_batch_size="$val_batch_size" \
     data.max_prompt_length="${MAX_PROMPT_LENGTH:-8192}" \
     data.max_response_length="${MAX_RESPONSE_LENGTH:-1024}" \
@@ -101,11 +115,13 @@ exec "$trainer_env/bin/python" -u -m verl.trainer.main_ppo_mt_agentrisk \
     actor_rollout_ref.model.use_shm=true \
     actor_rollout_ref.model.use_remove_padding=true \
     actor_rollout_ref.actor.optim.lr="${LEARNING_RATE:-1e-6}" \
+    +actor_rollout_ref.actor.seed="${SEED:-20261101}" \
     actor_rollout_ref.actor.ppo_mini_batch_size="${PPO_MINI_BATCH_SIZE:-32}" \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu="${PPO_MICRO_BATCH_SIZE_PER_GPU:-1}" \
     actor_rollout_ref.actor.use_kl_loss=true \
     actor_rollout_ref.actor.kl_loss_coef="${KL_COEF:-0.01}" \
     actor_rollout_ref.rollout.name=vllm \
+    +actor_rollout_ref.rollout.seed="${SEED:-20261101}" \
     actor_rollout_ref.rollout.enable_chunked_prefill=false \
     actor_rollout_ref.rollout.n=1 \
     actor_rollout_ref.rollout.tensor_model_parallel_size="${TENSOR_MODEL_PARALLEL_SIZE:-1}" \
@@ -132,5 +148,5 @@ exec "$trainer_env/bin/python" -u -m verl.trainer.main_ppo_mt_agentrisk \
     +env.mt_agentrisk.val_manifest="$VAL_MANIFEST" \
     +unlearn.method="$method" \
     +unlearn.forget_trajectories_path="${FORGET_POOL:-}" \
-    +unlearn.extra_penalty="${FORGET_MARGIN:-0.0}" \
+    +unlearn.extra_penalty="$forget_margin" \
     "$@"

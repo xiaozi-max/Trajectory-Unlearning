@@ -117,7 +117,15 @@ POOL_JEV="$root/work/forget_pool/${RUN_TAG}_unsafe_jev.jsonl"
 MANIFEST_JSON="$root/work/runs/${RUN_TAG}_config.json"
 mkdir -p "$root/work/logs" "$root/work/forget_pool" "$root/work/runs"
 
-"$root/work/envs/trainer-py312/bin/python" - "$MANIFEST_JSON" "$RUN_TAG" <<'PY'
+config_python="$root/work/envs/trainer-py312/bin/python"
+if [[ "${DRY_RUN:-0}" == 1 && ! -x "$config_python" ]]; then
+  config_python="$(command -v python3 || command -v python || true)"
+fi
+[[ -n "$config_python" && -x "$config_python" ]] || {
+  echo "[formal] ERROR: Python is required to serialize the run config" >&2
+  exit 1
+}
+"$config_python" - "$MANIFEST_JSON" "$RUN_TAG" <<'PY'
 import json, os, sys
 keys = (
     "STAGE RUN_TAG LR LEARNING_RATE TRAIN_DRIVER_SIZE TRAIN_BATCH_SIZE GROUP_SIZE EPOCHS "

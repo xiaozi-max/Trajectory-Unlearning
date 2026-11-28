@@ -18,6 +18,12 @@ def main(config):
 
 
 def run_ppo_mt_agentrisk(config) -> None:
+    from risk_aware_girpo.distributed_rollout import require_split_rollout_backend
+
+    require_split_rollout_backend(
+        config.trainer.get("distributed_rollout", {}),
+        tensor_parallel_size=int(config.actor_rollout_ref.rollout.tensor_model_parallel_size),
+    )
     if not ray.is_initialized():
         default_runtime_env = get_ppo_ray_runtime_env()
         ray_init_kwargs = config.get("ray_init", {})
@@ -99,19 +105,17 @@ class TaskRunner:
 
         from verl.trainer.ppo.ray_trainer import RayPPOTrainer, ResourcePoolManager, Role
 
+        split_enabled = bool(config.trainer.distributed_rollout.enable)
+        actor_role = Role.Actor if split_enabled else Role.ActorRollout
+        actor_worker = ActorRolloutRefWorker if split_enabled else actor_rollout_cls
         role_worker_mapping = {
-            Role.ActorRollout: ray.remote(actor_rollout_cls),
+            actor_role: ray.remote(actor_worker),
             Role.Critic: ray.remote(CriticWorker),
         }
 
         global_pool_id = "global_pool"
-        resource_pool_spec = {
-            global_pool_id: [config.trainer.n_gpus_per_node] * config.trainer.nnodes,
-        }
-        mapping = {
-            Role.ActorRollout: global_pool_id,
-            Role.Critic: global_pool_id,
-        }
+        resource_pool_spec = {global_pool_id: [config.trainer.n_gpus_per_node] * config.trainer.nnodes}
+        mapping = {actor_role: global_pool_id, Role.Critic: global_pool_id}
 
         if config.reward_model.enable:
             if config.reward_model.strategy in ["fsdp", "fsdp2"]:

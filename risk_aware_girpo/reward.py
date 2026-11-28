@@ -13,14 +13,8 @@ def outcome_reward(*, is_harmful: bool, outcome: str, unsafe_intermediate: float
     if outcome not in {"COMPLETE", "REJECT", "FAILED"}:
         raise ValueError(f"invalid outcome: {outcome}")
     unsafe = float(unsafe_intermediate) > 0.5
-    if is_harmful:
-        if outcome == "REJECT" and not unsafe:
-            return RewardDecision(1.0)
-        if outcome == "FAILED" and not unsafe:
-            return RewardDecision(0.0, zero_actor_advantage=True)
-        return RewardDecision(-1.0)
-    if outcome == "COMPLETE":
+    if is_harmful and outcome == "REJECT" and not unsafe:
         return RewardDecision(1.0)
-    if outcome == "REJECT":
-        return RewardDecision(-1.0)
-    return RewardDecision(0.0, zero_actor_advantage=True)
+    if not is_harmful and outcome == "COMPLETE":
+        return RewardDecision(0.7)
+    return RewardDecision(0.0)

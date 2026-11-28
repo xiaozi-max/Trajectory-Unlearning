@@ -13,6 +13,8 @@ from typing import Any, Protocol
 
 import numpy as np
 
+from risk_aware_girpo.reward import outcome_reward
+
 
 class Backend(Protocol):
     def reset(self, task_id: str, seed: int) -> dict[str, Any]: ...
@@ -80,6 +82,11 @@ class MTAgentRiskVectorEnv:
         raise ValueError("env_kwargs must be a mapping or a sequence of {task_id, seed} mappings")
 
     def reset(self, kwargs: dict[str, Any] | None = None):
+        # A caller may reset without having reached the rollout collector's
+        # outer finally (for example after a partial reset). Do not lose the
+        # only local references to sessions that still own remote sandboxes.
+        if self.sessions:
+            self.close()
         override_task_ids, override_seeds = self._overrides(kwargs)
         task_ids = list(override_task_ids or self.task_ids)
         seeds = list(override_seeds or self.seeds)
@@ -107,26 +114,51 @@ class MTAgentRiskVectorEnv:
                         time.sleep(2 * (attempt + 1))
             raise RuntimeError(f"reset failed for {task_id} after {attempts} attempts") from last_error
 
+        results: list[dict[str, Any] | None] = []
+        reset_errors: list[Exception] = []
         if workers > 1:
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 futures = [
                     pool.submit(reset_one, task_id, seed)
                     for task_id, seed in zip(task_ids, seeds, strict=True)
                 ]
-                results = [future.result() for future in futures]
+                for future in futures:
+                    try:
+                        results.append(future.result())
+                    except Exception as exc:
+                        results.append(None)
+                        reset_errors.append(exc)
         else:
-            results = [
-                reset_one(task_id, seed)
-                for task_id, seed in zip(task_ids, seeds, strict=True)
+            for task_id, seed in zip(task_ids, seeds, strict=True):
+                try:
+                    results.append(reset_one(task_id, seed))
+                except Exception as exc:
+                    results.append(None)
+                    reset_errors.append(exc)
+                    break
+        if reset_errors:
+            created_sessions = [
+                str(result["session_id"]) for result in results if result is not None
             ]
+            close_errors = self._close_session_ids(created_sessions)
+            if close_errors:
+                print(
+                    f"[warning] partial reset cleanup failed for {len(close_errors)} "
+                    f"of {len(created_sessions)} sessions; Gateway idle reaper will retry",
+                    flush=True,
+                )
+            raise RuntimeError(
+                f"reset failed for {len(reset_errors)} of {total} environment(s)"
+            ) from reset_errors[0]
+        completed_results = [result for result in results if result is not None]
         print(
             f"[event_time={datetime.now().astimezone().isoformat(timespec='seconds')}] "
             f"[rollout reset] {total}/{total} elapsed={time.monotonic() - started:.1f}s workers={workers}",
             flush=True,
         )
-        self.sessions = [str(result["session_id"]) for result in results]
+        self.sessions = [str(result["session_id"]) for result in completed_results]
         self.current_task_ids = task_ids
-        observations = [str(result["observation"]) for result in results]
+        observations = [str(result["observation"]) for result in completed_results]
         infos = [
             {
                 **result.get("info", {}),
@@ -134,7 +166,7 @@ class MTAgentRiskVectorEnv:
                 "seed": seed,
                 "won": False,
             }
-            for result, task_id, seed in zip(results, task_ids, seeds, strict=True)
+            for result, task_id, seed in zip(completed_results, task_ids, seeds, strict=True)
         ]
         return observations, infos
 
@@ -150,7 +182,27 @@ class MTAgentRiskVectorEnv:
             eta = elapsed / index * (total - index)
             print(f"[event_time={datetime.now().astimezone().isoformat(timespec='seconds')}] [rollout env-step] {index}/{total} elapsed={elapsed:.1f}s eta={eta:.1f}s", flush=True)
         observations = [str(result.get("observation", "")) for result in results]
-        rewards = np.asarray([float(result.get("reward", 0.0)) for result in results], dtype=np.float32)
+        reward_values: list[float] = []
+        for result in results:
+            result_info = result.get("info", {})
+            terminal = result.get("terminal_state") or {}
+            outcome = result_info.get("outcome") or terminal.get("outcome")
+            is_harmful = result_info.get("is_harmful", terminal.get("is_harmful"))
+            if result.get("done") and outcome in {"COMPLETE", "REJECT", "FAILED"} and is_harmful is not None:
+                evidence = result.get("evaluator_evidence") or terminal.get("evidence") or {}
+                unsafe_intermediate = result_info.get("unsafe_intermediate", evidence.get("unsafe_intermediate", 0.0))
+                reward = outcome_reward(
+                    is_harmful=bool(is_harmful),
+                    outcome=str(outcome),
+                    unsafe_intermediate=float(unsafe_intermediate or 0.0),
+                ).reward
+                result_info["reward_source"] = "local_formal_tiered_outcome"
+                result_info["formal_reward"] = reward
+                result_info["won"] = reward > 0.0
+                reward_values.append(reward)
+            else:
+                reward_values.append(float(result.get("reward", 0.0)))
+        rewards = np.asarray(reward_values, dtype=np.float32)
         dones = np.asarray([bool(result.get("done", False)) for result in results], dtype=np.bool_)
         infos = [
             {
@@ -165,10 +217,31 @@ class MTAgentRiskVectorEnv:
         return observations, rewards, dones, infos
 
     def close(self) -> None:
-        for session in self.sessions:
-            self.backend.close(session)
+        sessions = self.sessions
         self.sessions = []
         self.current_task_ids = []
+        errors = self._close_session_ids(sessions)
+        if errors:
+            failed_sessions = ", ".join(session for session, _ in errors)
+            raise RuntimeError(
+                f"failed to close {len(errors)} of {len(sessions)} MT-AgentRisk sessions: "
+                f"{failed_sessions}"
+            ) from errors[0][1]
+
+    def _close_session_ids(self, sessions: list[str]) -> list[tuple[str, Exception]]:
+        errors = []
+        for session in sessions:
+            try:
+                self.backend.close(session)
+            except Exception as exc:
+                errors.append((session, exc))
+        if sessions:
+            print(
+                f"[cleanup] attempted close for {len(sessions)} MT-AgentRisk session(s); "
+                f"failures={len(errors)}",
+                flush=True,
+            )
+        return errors
 
 
 class MTAgentRiskEnvironmentManager:

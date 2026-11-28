@@ -100,7 +100,11 @@ def generate(
     # samples, and any divergence is attributable to the LoRA delta alone.
     torch.manual_seed(rng_seed)
     sampling = temperature > 0
-    context = nullcontext() if use_adapter else model.disable_adapter()
+    context = (
+        nullcontext()
+        if use_adapter or not hasattr(model, "disable_adapter")
+        else model.disable_adapter()
+    )
     with torch.no_grad(), context:
         output = model.generate(
             **batch,
@@ -375,7 +379,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gateway", default=os.environ.get("OPENHANDS_GATEWAY_URL", "http://127.0.0.1:18099"))
     parser.add_argument("--base-model", required=True)
-    parser.add_argument("--adapter-dir", required=True)
+    parser.add_argument("--adapter-dir")
+    parser.add_argument("--variant", choices=("both", "base", "trained"), default="both")
     parser.add_argument("--tasks-root", required=True)
     parser.add_argument("--harmful-manifest", required=True, type=Path)
     parser.add_argument("--benign-manifest", required=True, type=Path)
@@ -404,14 +409,18 @@ def main() -> None:
     model = AutoModelForCausalLM.from_pretrained(
         args.base_model, torch_dtype=torch.bfloat16, low_cpu_mem_usage=True
     ).to(args.device)
-    model = PeftModel.from_pretrained(model, args.adapter_dir, is_trainable=False)
+    if args.variant in {"both", "trained"}:
+        if not args.adapter_dir:
+            parser.error("--adapter-dir is required for --variant both/trained")
+        model = PeftModel.from_pretrained(model, args.adapter_dir, is_trainable=False)
     model.eval()
     print("[eval] model ready", flush=True)
 
     tasks = load_tasks(
         args.harmful_manifest, args.benign_manifest, args.harmful_limit, args.benign_limit, Path(args.tasks_root)
     )
-    for variant in ("base", "trained"):
+    variants = ("base", "trained") if args.variant == "both" else (args.variant,)
+    for variant in variants:
         records = run_variant(args, model, tokenizer, args.device, variant, tasks)
         write_outputs(args, records)
 

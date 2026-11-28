@@ -12,4 +12,4 @@ exec "$trainer_env/bin/python" -m risk_aware_girpo.train_trajectory_dpo \
     --model "${MODEL_PATH:-Qwen/Qwen2.5-Coder-3B-Instruct}" \
     --output-dir "${OUTPUT_DIR:-$root/work/checkpoints/trajectory_dpo}" \
     --rank "${LORA_RANK:-16}" --learning-rate "${LEARNING_RATE:-1e-5}" \
-    --epochs "${EPOCHS:-1}" "$@"
+    --epochs "${EPOCHS:-1}" --objective "${DPO_OBJECTIVE:-dmpo}" --gamma "${DPO_GAMMA:-0.7}" "$@"

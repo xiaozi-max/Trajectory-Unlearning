@@ -17,3 +17,15 @@ bash scripts/run_trajectory_dpo.sh --model Qwen/Qwen2.5-Coder-3B-Instruct
 ```
 
 每条 trajectory 的 score 是各步实际 response token 的 conditional log probability 之和除以 response token 总数；prompt 与 padding token 均被 mask。每步只截断 prompt 左侧，response 超长时直接报错；不会在中间 step 人为添加 EOS。Reference 为同一 base model 关闭 LoRA adapter 的输出。训练产物是 LoRA adapter，需按与其他组相同的 held-out tasks/seeds 独立评测。此实现是针对本项目的 trajectory-level DPO 设计，不声称复现所引论文的完整算法。
+
+## Objective used in this project
+
+The default objective is `DMPO`-style multi-turn preference optimization, informed by the official [DMPO implementation](https://github.com/swt-user/DMPO). It keeps exact per-turn prompt/response masking, applies DMPO's front-loaded per-turn coefficients controlled by `gamma=0.7` and normalizes the resulting token score, and then computes the reference-relative Bradley--Terry preference loss. This preserves the safety preference construction from [Safety Training May Persist Through Helpfulness Optimization in LLM Agents](https://github.com/bplaut/safety-persists-llm-agents): reviewed `REJECT` trajectories are `chosen`, verified harmful `COMPLETE` trajectories are `rejected`, and ambiguous/failed attempts are excluded.
+
+Use the unweighted compatibility objective only for an ablation:
+
+```bash
+DPO_OBJECTIVE=dpo DPO_GAMMA=1.0 bash scripts/experiments/run_trajectory_dpo.sh
+```
+
+The DMPO-inspired implementation is an adaptation for this repository's Gateway trajectory schema, not a claim of byte-for-byte reproduction of either upstream training pipeline.

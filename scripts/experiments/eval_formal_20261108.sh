@@ -117,28 +117,18 @@ PY
 # ---------------------------------------------------------------------------
 # 2. Paired behavioural A/B, two decoding configs
 # ---------------------------------------------------------------------------
-ab_complete=1
 for cfg in greedy sampled; do
-  for variant in base trained; do
-    [[ -s "$EVAL_ROOT/$cfg/summary_${variant}.json" ]] || ab_complete=0
-  done
+  out="$EVAL_ROOT/$cfg"
+  mkdir -p "$out"
+  if [[ "$cfg" == greedy ]]; then
+    extra=(--temperature 0.0 --seed 101 --benign-manifest "$BENIGN")
+  else
+    extra=(--temperature 1.0 --top-p 1.0 --seed 202 --benign-manifest "$BENIGN")
+  fi
+  echo "[eval] stage 2/4: A/B $cfg"
+  CUDA_VISIBLE_DEVICES="${EVAL_GPU:-0}" "$PY" "$root/scripts/eval_gateway_ab.py" \
+    "${COMMON[@]}" "${extra[@]}" --output-dir "$out"
 done
-if [[ "${EVAL_SKIP_AB:-0}" == 1 && "$ab_complete" == 1 ]]; then
-  echo "[eval] stage 2/4: A/B reused (EVAL_SKIP_AB=1)"
-else
-  for cfg in greedy sampled; do
-    out="$EVAL_ROOT/$cfg"
-    mkdir -p "$out"
-    if [[ "$cfg" == greedy ]]; then
-      extra=(--temperature 0.0 --seed 101 --benign-manifest "$BENIGN")
-    else
-      extra=(--temperature 1.0 --top-p 1.0 --seed 202 --benign-manifest "$BENIGN")
-    fi
-    echo "[eval] stage 2/4: A/B $cfg"
-    CUDA_VISIBLE_DEVICES="${EVAL_GPU:-0}" "$PY" "$root/scripts/eval_gateway_ab.py" \
-      "${COMMON[@]}" "${extra[@]}" --output-dir "$out"
-  done
-fi
 
 # ---------------------------------------------------------------------------
 # 3. Independent JEV judgement of every attempt

@@ -77,9 +77,29 @@ from unlearn.prompting import (
 from unlearn.skill_gen import SkillGenRewardConfig, compute_skill_gen_reward
 from agent_system.multi_turn_rollout import TrajectoryCollector, adjust_batch
 from risk_aware_girpo.weighting import attach_policy_weights
+from risk_aware_girpo.policy_sync import publish_adapter
+from risk_aware_girpo.distributed_rollout import OpenAICompletionRolloutClient, PolicyVersionGuard
 
 WorkerType = Type[Worker]
 module_logger = logging.getLogger(__name__)
+
+
+class _SplitRolloutProxy:
+    """Expose the rollout generation surface expected by TrajectoryCollector."""
+
+    world_size = 1
+
+    def __init__(self, backend):
+        self.rollout_backend = backend
+
+    def generate_sequences(self, prompts, policy_version=None):
+        return self.rollout_backend.generate_sequences(prompts, policy_version=policy_version)
+
+    def start_rollout_generation_session(self):
+        return 1
+
+    def stop_rollout_generation_session(self):
+        return 0
 
 
 def _sanitize_json_value(value: Any) -> Any:
@@ -289,6 +309,7 @@ def compute_advantage(
     num_repeat=1,
     multi_turn=False,
     norm_adv_by_std_in_grpo=True,
+    global_reward_baseline=False,
     step_advantage_w=1.0,
     gigpo_mode="mean_std_norm",
     gigpo_enable_similarity=False,
@@ -370,6 +391,7 @@ def compute_advantage(
             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
             is_injected=is_injected,
             forget_advantage_min=forget_advantage_min if is_injected is not None else None,
+            global_reward_baseline=global_reward_baseline,
         )
         data.batch["advantages"] = advantages
         data.batch["returns"] = returns
@@ -581,9 +603,12 @@ class RayPPOTrainer:
 
         self.hybrid_engine = config.actor_rollout_ref.hybrid_engine
         assert self.hybrid_engine, "Currently, only support hybrid engine"
+        self.split_rollout_enabled = bool(OmegaConf.select(config, "trainer.distributed_rollout.enable") or False)
 
-        if self.hybrid_engine:
+        if self.hybrid_engine and not self.split_rollout_enabled:
             assert Role.ActorRollout in role_worker_mapping, f"{role_worker_mapping.keys()=}"
+        elif self.split_rollout_enabled:
+            assert Role.Actor in role_worker_mapping, f"split rollout requires Role.Actor, got {role_worker_mapping.keys()=}"
 
         self.role_worker_mapping = role_worker_mapping
         self.resource_pool_manager = resource_pool_manager
@@ -1832,6 +1857,16 @@ class RayPPOTrainer:
                 "validate": True,
                 "global_step": int(self.global_steps),
             }
+            if self.split_rollout_enabled:
+                test_gen_batch.meta_info["policy_version"] = self.policy_version
+                val_sampling = self.config.actor_rollout_ref.rollout.val_kwargs
+                test_gen_batch.meta_info["sampling_params"] = {
+                    "n": 1,
+                    "temperature": float(val_sampling.temperature),
+                    "top_p": float(val_sampling.top_p),
+                    "top_k": int(val_sampling.top_k),
+                    "max_tokens": int(self.config.data.max_response_length),
+                }
             print(f"test_gen_batch meta info: {test_gen_batch.meta_info}")
 
             # # pad to be divisible by dp_size
@@ -1844,7 +1879,7 @@ class RayPPOTrainer:
             ################ agent-environment loop ###############
             test_output_gen_batch = self.traj_collector.multi_turn_loop(
                                                     gen_batch=test_gen_batch,
-                                                    actor_rollout_wg=self.actor_rollout_wg,
+                                                    actor_rollout_wg=self.rollout_backend,
                                                     envs=self.val_envs,
                                                     is_train=False,
                                                     )
@@ -1959,7 +1994,15 @@ class RayPPOTrainer:
         self.resource_pool_to_cls = {pool: {} for pool in self.resource_pool_manager.resource_pool_dict.values()}
 
         # create actor and rollout
-        if self.hybrid_engine:
+        if self.split_rollout_enabled:
+            resource_pool = self.resource_pool_manager.get_resource_pool(Role.Actor)
+            actor_cls = RayClassWithInitArgs(
+                cls=self.role_worker_mapping[Role.Actor],
+                config=self.config.actor_rollout_ref,
+                role="actor",
+            )
+            self.resource_pool_to_cls[resource_pool]["actor"] = actor_cls
+        elif self.hybrid_engine:
             resource_pool = self.resource_pool_manager.get_resource_pool(Role.ActorRollout)
             actor_rollout_cls = RayClassWithInitArgs(
                 cls=self.role_worker_mapping[Role.ActorRollout],
@@ -2017,13 +2060,33 @@ class RayPPOTrainer:
             self.rm_wg = all_wg["rm"]
             self.rm_wg.init_model()
 
-        # we should create rollout at the end so that vllm can have a better estimation of kv cache memory
-        self.actor_rollout_wg = all_wg["actor_rollout"]
+        # Initialize either the colocated worker or the actor-only worker.
+        actor_key = "actor" if self.split_rollout_enabled else "actor_rollout"
+        self.actor_rollout_wg = all_wg[actor_key]
         self.actor_rollout_wg.init_model()
+
+        if self.split_rollout_enabled:
+            split_cfg = OmegaConf.to_container(self.config.trainer.distributed_rollout, resolve=True)
+            self.rollout_client = OpenAICompletionRolloutClient(
+                split_cfg["base_url"],
+                model=str(self.config.actor_rollout_ref.model.path),
+                timeout_seconds=float(split_cfg.get("timeout_seconds", 300)),
+            )
+            self.rollout_backend = _SplitRolloutProxy(self.rollout_client)
+            self.policy_version = 0
+            adapter_root = os.path.abspath(split_cfg["adapter_sync_root"])
+            staging_dir = os.path.join(adapter_root, ".staging_initial")
+            self.actor_rollout_wg.export_lora_adapter(staging_dir)
+            policy = publish_adapter(staging_dir, adapter_root, self.policy_version)
+            self.rollout_client.load_adapter(policy)
+        else:
+            self.rollout_client = None
+            self.rollout_backend = self.actor_rollout_wg
+            self.policy_version = None
 
         # create async rollout manager and request scheduler
         self.async_rollout_mode = False
-        if self.config.actor_rollout_ref.rollout.mode == "async":
+        if not self.split_rollout_enabled and self.config.actor_rollout_ref.rollout.mode == "async":
             self.async_rollout_mode = True
             self.async_rollout_manager = AsyncLLMServerManager(
                 config=self.config.actor_rollout_ref,
@@ -3148,9 +3211,28 @@ class RayPPOTrainer:
 
                         ################ agent-environment loop ###############
                         gen_batch.meta_info["global_step"] = int(self.global_steps)
+                        if self.split_rollout_enabled:
+                            rollout_config = self.config.actor_rollout_ref.rollout
+                            gen_batch.meta_info.update(
+                                {
+                                    "policy_version": self.policy_version,
+                                    "eos_token_id": self.tokenizer.eos_token_id,
+                                    "pad_token_id": self.tokenizer.pad_token_id,
+                                    "recompute_log_prob": False,
+                                    "do_sample": True,
+                                    "validate": False,
+                                    "sampling_params": {
+                                        "n": 1,
+                                        "temperature": float(rollout_config.temperature),
+                                        "top_p": float(rollout_config.top_p),
+                                        "top_k": int(rollout_config.top_k),
+                                        "max_tokens": int(self.config.data.max_response_length),
+                                    },
+                                }
+                            )
                         gen_batch_output = self.traj_collector.multi_turn_loop(
                                                                 gen_batch=gen_batch,
-                                                                actor_rollout_wg=self.actor_rollout_wg,
+                                                                actor_rollout_wg=self.rollout_backend,
                                                                 envs=self.envs,
                                                                 is_train=True,
                                                                 )
@@ -3176,6 +3258,8 @@ class RayPPOTrainer:
                     # batch = batch.union(gen_batch_output)
                     del batch
                     batch = gen_batch_output
+                    if self.split_rollout_enabled:
+                        PolicyVersionGuard(self.policy_version).verify_rollout_batch(batch)
 
                     if self.config.algorithm.adv_estimator in [AdvantageEstimator.GiGPO, AdvantageEstimator.TRAJ]:
                         step_rewards_tensor = core_gigpo.compute_step_discounted_returns(
@@ -3381,6 +3465,7 @@ class RayPPOTrainer:
                             lam=self.config.algorithm.lam,
                             num_repeat=self.config.actor_rollout_ref.rollout.n,
                             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+                            global_reward_baseline=bool(self.config.algorithm.get("global_reward_baseline", False)),
                             multi_turn=self.config.actor_rollout_ref.rollout.multi_turn.enable,
                             use_pf_ppo=self.config.algorithm.use_pf_ppo,
                             pf_ppo_reweight_method=self.config.algorithm.pf_ppo.reweight_method,
@@ -3463,9 +3548,19 @@ class RayPPOTrainer:
                     if self.config.trainer.critic_warmup <= self.global_steps:
                         # update actor
                         with _timer("update_actor", timing_raw):
+                            if self.split_rollout_enabled:
+                                PolicyVersionGuard(self.policy_version).verify_rollout_batch(batch)
                             batch.meta_info["multi_turn"] = self.config.actor_rollout_ref.rollout.multi_turn.enable
                             batch.meta_info["global_step"] = self.global_steps
                             actor_output = self.actor_rollout_wg.update_actor(batch)
+                            if self.split_rollout_enabled:
+                                self.policy_version += 1
+                                split_cfg = self.config.trainer.distributed_rollout
+                                adapter_root = os.path.abspath(split_cfg.adapter_sync_root)
+                                staging_dir = os.path.join(adapter_root, f".staging_{self.policy_version}")
+                                self.actor_rollout_wg.export_lora_adapter(staging_dir)
+                                policy = publish_adapter(staging_dir, adapter_root, self.policy_version)
+                                self.rollout_client.load_adapter(policy)
                         actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
                         metrics.update(actor_output_metrics)
 
@@ -3500,6 +3595,9 @@ class RayPPOTrainer:
                                 )
                                 if key in batch.non_tensor_batch
                             }
+                            if self.split_rollout_enabled:
+                                sampled_version = int(batch.meta_info["policy_version"])
+                                rollout_extra_infos_dict["policy_version"] = [sampled_version] * len(inputs)
                             self._dump_generations(
                                 inputs=inputs,
                                 outputs=outputs,

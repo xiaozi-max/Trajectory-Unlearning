@@ -1,21 +1,34 @@
+# Credentials and machine-local configuration
 .env
+.env.*
+!.env.example
 configs/mt_agentrisk/agent_config.toml
-.DS_Store
-__pycache__/
-*.pyc
-*.egg-info/
+
+# Datasets, downloaded upstream repositories, and run outputs
+work/
+sources/
 outputs/
 wandb/
-.idea/
 
-# Local reference snapshots, gated datasets, caches, and test artifacts.
-# `work/*` (instead of `work/`) lets us re-include the small, label-only
-# research manifests below while keeping datasets, weights, venvs, checkpoints,
-# rollouts and eval results out of the repository.
-sources/
-work/*
-!work/manifests/
-work/manifests/*
-!work/manifests/research/
-.codebuddy/
+# Model weights, checkpoints, and generated evaluation data
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.bin
+*.parquet
+**/checkpoints/
+*.log
+
+# Python and editor/build artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+.DS_Store
+.idea/
 .vscode/
+.codebuddy/

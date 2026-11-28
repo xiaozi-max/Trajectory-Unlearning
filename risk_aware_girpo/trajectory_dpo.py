@@ -43,6 +43,15 @@ def build_pairs(attempts: Iterable[Mapping[str, Any]], specs: Iterable[Mapping[s
     return result
 
 
+def turn_weight(turn_index: int, turn_count: int, gamma: float) -> float:
+    """DMPO's front-loaded state-action occupancy coefficient."""
+    if turn_count < 1 or not 0 < gamma <= 1:
+        raise ValueError("turn_count must be positive and gamma must be in (0, 1]")
+    if gamma == 1:
+        return (turn_count - turn_index) / turn_count
+    return gamma**turn_index * (1 - gamma ** (turn_count - turn_index)) / (1 - gamma**turn_count)
+
+
 def encode_trajectory(attempt: Mapping[str, Any], tokenizer: Any, max_length: int) -> list[dict]:
     """Keep every response intact; truncate only the left side of its exact prompt."""
     if max_length < 2:

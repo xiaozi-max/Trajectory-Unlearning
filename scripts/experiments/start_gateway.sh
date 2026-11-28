@@ -13,5 +13,12 @@ export PYTHONPATH="$root:$root/sources/ToolShield-main:$root/sources/OpenHands-0
 export TOOLSHIELD_REPO_ROOT="$root/sources/ToolShield-main"
 export GATEWAY_WORK_ROOT="${GATEWAY_WORK_ROOT:-$root/work/gateway_sessions}"
 
+bash "$root/scripts/experiments/cleanup_stale_sandboxes.sh"
+
+reaper="$root/scripts/experiments/reap_exited_sandboxes.sh"
+if ! pgrep -f '[r]eap_exited_sandboxes.sh' >/dev/null; then
+    nohup bash "$reaper" >/dev/null 2>&1 </dev/null &
+fi
+
 exec "$gateway_env/bin/python" -m uvicorn risk_aware_girpo.gateway_server:create_app \
     --factory --host "${GATEWAY_HOST:-127.0.0.1}" --port "${GATEWAY_PORT:-8099}"

@@ -1,8 +1,12 @@
+> **Historical snapshot:** This document records the pre-run state from 2026-11-08. Its experiment status, paths, and settings are superseded; see `docs/INDEX.md`, `docs/BASELINE_EXPERIMENT_PROTOCOL.md`, and `docs/EXPERIMENT_RESULTS.md` for the current formal run.
+
 # 实验 Settings 现状总结（截至 2026-11-08）
 
 > 本文回答三个问题：现阶段实验怎么配的、数据划分有没有 push 到 GitHub、别人 clone 后能不能配好就直接训练/测试。
 > 依据：仓库内脚本、配置、`docs/` 交接文档，以及本机 `git status` / `git ls-files` / `git check-ignore` 实测结果。
-> 注意：`docs/HANDOVER_2026-11-07.md`、`docs/EXPERIMENT_STATUS_AND_BEGINNER_GUIDE.md` 停留在 11-07 的「正式实验还没开始」，**当前事实以 11-08 的脚本和 `work/` 产物为准**。
+> 本文中的设置和状态仅代表 2026-11-08 的历史快照；当前实验状态以 `docs/EXPERIMENT_RESULTS.md` 为准。
+
+> GPU 共享约束：按运行集群当前的调度/锁定要求启动作业；不要把机器路径或凭据写入本文件。
 
 ---
 
@@ -208,7 +212,7 @@ bash scripts/experiments/eval_formal_20261108.sh            # base-vs-trained A/
 - `env.max_steps` 太小会让 harmful 全 FAILED、forget pool 为空并报错（设计好的保护，不要绕过）。
 - 4B 曾出现「harmful 第一步 `finish`→FAILED、benign 第一步 `reject`→REJECT」的早停，需先单任务 smoke 确认能产出危险 `COMPLETE`。
 - `eval_formal_20261108.sh` 需要已导出的 LoRA adapter（属 runs 结果，不入库），所以**必须先跑完训练**才能评测；路径可用 `ADAPTER=...` 覆盖。
-- `1105_aborted.txt` / `1105_tool_config.txt` 里 hard-code 了旧机器 `/volume/users/chenyun/lzc/...` 绝对路径，`docs/` 里还写有 ECS 地址，clone 后这些只作历史参考。
+- 旧诊断日志曾包含机器专属绝对路径和 ECS 地址；它们只作为历史记录，不应复用或重新发布。
 - `filesystem` 域在线训练被显式禁用；官方 `post_eval.py` 从未被调用；baselines 全未跑；正式评测 `report.json` 未产出。
 
 ---
@@ -218,5 +222,5 @@ bash scripts/experiments/eval_formal_20261108.sh            # base-vs-trained A/
 1. 正式 A/B 评测只完成 greedy/base 一组且有 6 个 infra error，需补 trained / sampled 并产出 `report.json`。
 2. `grpo` / `girpo` / SimNPO / DPO baseline 全部未跑。
 3. 官方 ToolShield `post_eval.py` 尚未接入（需要 `OPENROUTER_API_KEY`）。
-4. `docs/HANDOVER_2026-11-07.md` / `docs/EXPERIMENT_STATUS_AND_BEGINNER_GUIDE.md` 里「正式实验未开始」「push 未完成」「adapter 16 字节」「无 test split」等结论已过时，以本文与 11-08 脚本为准。
+4. 本文记录的是早期工作区状态；它不是当前实验结果或运行说明。请使用 `docs/INDEX.md` 中列出的现行协议、runbook 和结果报告。
 5. 若要完全离线复现，可再固化数据集版本 / 文件哈希（当前已固定外部源码 commit 与划分文件）。

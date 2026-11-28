@@ -61,6 +61,7 @@ def get_args():
     parser.add_argument('-P', '--process', type=int, default=None, help="The maximum number of running processes per GPU. ")
     parser.add_argument('-U', '--util', type=int, default=None, help="The maximum utilization rate per GPU. ")
     parser.add_argument('-I', '--id', nargs='*', default=None, help="The list of specified GPU id(s).")
+    parser.add_argument("--empty", action="store_true", help="Require a completely idle GPU")
     parser.add_argument('-v', '--verbose', action='store_true', help="Print per-GPU rejection reasons to stderr when no GPU qualifies.")
 
     return parser.parse_args()
@@ -78,6 +79,13 @@ def main():
             continue
         reasons = []
         info = gpu_status_dict[id]
+        if args.empty:
+            if (info["used memory"] or 0) > 0:
+                reasons.append(f"used mem {info['used memory']:.0f}MB>0")
+            if (info["gpu util"] or 0) > 0:
+                reasons.append(f"util {info['gpu util']:.0f}%>0")
+            if (info["process num"] or 0) > 0:
+                reasons.append(f"procs {info['process num']}>0")
         free_mem = (info['total memory'] or 0) - (info['used memory'] or 0)
         if args.memory is not None:
             if info['used memory'] is None or info['total memory'] is None:

@@ -43,12 +43,27 @@ tag="cp$("$py" -c 'import sys; print(f"{sys.version_info.major}{sys.version_info
 abi="$("$py" -c 'import torch; print("TRUE" if torch._C._GLIBCXX_USE_CXX11_ABI else "FALSE")')"
 fa_version="2.8.3"
 wheel="$PIP_CACHE_DIR/flash_attn-${fa_version}+cu12torch2.8cxx11abi${abi}-${tag}-${tag}-linux_x86_64.whl"
-if [[ ! -s "$wheel" ]]; then
-    echo "[conda] downloading $wheel"
-    curl -sSL --retry 3 -o "$wheel" \
-        "https://github.com/Dao-AILab/flash-attention/releases/download/v${fa_version}/$(basename "$wheel")"
+installed_fa_version="$("$py" -c 'from importlib.metadata import version; print(version("flash-attn"))' 2>/dev/null || true)"
+if [[ "$installed_fa_version" == "$fa_version" ]]; then
+    echo "[conda] reusing installed flash-attn $installed_fa_version"
+else
+    if [[ ! -s "$wheel" ]] || ! "$py" -c 'import sys, zipfile; sys.exit(zipfile.is_zipfile(sys.argv[1]))' "$wheel"; then
+        partial="${wheel}.part"
+        if [[ -s "$wheel" ]]; then
+            mv "$wheel" "$partial"
+        fi
+        echo "[conda] downloading/resuming $partial"
+        curl --http1.1 -sSL --retry 5 --retry-all-errors --retry-delay 2 \
+            --continue-at - -o "$partial" \
+            "https://github.com/Dao-AILab/flash-attention/releases/download/v${fa_version}/$(basename "$wheel")"
+        "$py" -c 'import sys, zipfile; sys.exit(zipfile.is_zipfile(sys.argv[1]))' "$partial" || {
+            echo "[conda] ERROR: downloaded flash-attn wheel is incomplete or invalid" >&2
+            exit 1
+        }
+        mv "$partial" "$wheel"
+    fi
+    "$py" -m pip install --no-deps "$wheel"
 fi
-"$py" -m pip install --no-deps "$wheel"
 
 # `pip check` reports a cosmetic "decord 0.6.0 is not supported on this
 # platform" marker on this image. Fail on any OTHER inconsistency.

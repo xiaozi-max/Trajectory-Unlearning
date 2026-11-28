@@ -1,4 +1,5 @@
-from bs4 import BeautifulSoup
+from bs4 import os
+import BeautifulSoup
 from bs4.element import Comment
 from enum import Enum
 import re, time
@@ -19,7 +20,7 @@ HEADER_ = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (K
 DEBUG_HTML = "temp.html"
 NUM_PROD_LIMIT = 10
 
-WEBSHOP_URL = "http://3.83.245.205:3000"
+WEBSHOP_URL = os.environ.get("WEBSHOP_URL", "http://127.0.0.1:3000")
 WEBSHOP_SESSION = "abc"
 
 

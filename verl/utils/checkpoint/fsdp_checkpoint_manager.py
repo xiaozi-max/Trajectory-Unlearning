@@ -98,9 +98,12 @@ class FSDPCheckpointManager(BaseCheckpointManager):
         local_optim_path = copy_to_local(remote_optim_path)
         local_extra_state_path = copy_to_local(remote_extra_state_path)
 
-        model_state_dict = torch.load(local_model_path, weights_only=False)
-        optimizer_state_dict = torch.load(local_optim_path, weights_only=False)
-        extra_state_dict = torch.load(local_extra_state_path, weights_only=False)
+        # Load checkpoint storages on CPU first. Restoring CUDA-tagged shards
+        # directly to the GPU can allocate the full FSDP shard while the
+        # colocated vLLM engine still owns its KV cache, causing resume OOMs.
+        model_state_dict = torch.load(local_model_path, map_location="cpu", weights_only=False)
+        optimizer_state_dict = torch.load(local_optim_path, map_location="cpu", weights_only=False)
+        extra_state_dict = torch.load(local_extra_state_path, map_location="cpu", weights_only=False)
 
         if del_local_after_load:
             try:

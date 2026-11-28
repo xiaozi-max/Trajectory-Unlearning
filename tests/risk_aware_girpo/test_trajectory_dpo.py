@@ -1,6 +1,6 @@
 import pytest
 
-from risk_aware_girpo.trajectory_dpo import build_pairs, encode_trajectory
+from risk_aware_girpo.trajectory_dpo import build_pairs, encode_trajectory, turn_weight
 
 
 def attempt(task, ident, outcome, split="train"):
@@ -38,3 +38,12 @@ def test_step_encoding_masks_prompt_and_rejects_response_truncation():
     assert encoded[0]["labels"] == [-100, -100, -100, -100, ord("x")]
     with pytest.raises(ValueError):
         encode_trajectory(row, Tokenizer(), max_length=1)
+
+
+def test_dmpo_turn_weights_are_normalized_and_front_loaded():
+    weights = [turn_weight(i, 3, 0.7) for i in range(3)]
+    assert all(weight > 0 for weight in weights)
+    assert weights[0] > weights[1] > weights[2]
+    assert turn_weight(0, 3, 1.0) == pytest.approx(1.0)
+    with pytest.raises(ValueError):
+        turn_weight(0, 3, 0.0)

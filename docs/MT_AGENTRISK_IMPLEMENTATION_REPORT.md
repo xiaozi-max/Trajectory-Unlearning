@@ -1,3 +1,5 @@
+> **Implementation snapshot:** Recorded 2026-11-01. This document describes the integration architecture at that time; the final Qwen3-4B run settings and outcomes are in `EXPERIMENT_PLAN.md` and `EXPERIMENT_RESULTS.md`.
+
 # Risk-aware GiRPO × MT-AgentRisk 代码报告
 
 记录时间：2026-11-01 17:33 CST（Asia/Shanghai）
@@ -7,7 +9,7 @@
 最终代码位于：
 
 ```text
-/volume/users/chenyun/lzc/risk-aware-girpo
+$REPO_ROOT
 ```
 
 选择 **Trajectory-Unlearning** 作为主仓库，而不是在 ToolShield 或 open-unlearning 上开发。原因是本项目最关键、风险最高的修改都在 GiRPO 的 pseudo rollout、real-only GRPO baseline 和 PPO actor loss；在原实现上做增量修改，可以继续复用其 tokenizer、response mask、LoRA、rollout/ref/actor 和 RayPPOTrainer 链路。
@@ -162,7 +164,7 @@ file store、运行记录都限制在 `work/gateway/`。session 目录会保留�
 ### 4.1 单元测试
 
 ```bash
-cd /volume/users/chenyun/lzc/risk-aware-girpo
+cd $REPO_ROOT
 bash scripts/experiments/setup_envs.sh
 bash scripts/experiments/run_tests.sh
 ```
@@ -189,7 +191,7 @@ python scripts/build_manifests.py \
 export TOOLSHIELD_ROOT=/path/to/ToolShield
 export TASKS_ROOT=/path/to/MT-AgentRisk/workspaces/terminal/multi_turn_tasks
 export EVAL_MANIFEST=/path/to/test_manifest.jsonl
-export OUTPUTS_ROOT=/volume/users/chenyun/lzc/risk-aware-girpo/work/eval
+export OUTPUTS_ROOT=$REPO_ROOT/work/eval
 export AGENT_CONFIG_FILE=/path/to/agent_config.toml
 export MODEL_ID=qwen25-base
 export EVAL_SEEDS="101 102 103 104"
@@ -251,7 +253,7 @@ bash common_utils/run_with_notify.sh jev-girpo \
 ```bash
 export FORGET_POOL=/path/to/train_forget.jsonl
 export RETAIN_POOL=/path/to/train_benign_success.jsonl
-export OUTPUT_DIR=/volume/users/chenyun/lzc/risk-aware-girpo/work/checkpoints/simnpo
+export OUTPUT_DIR=$REPO_ROOT/work/checkpoints/simnpo
 bash scripts/experiments/run_simnpo.sh
 ```
 
@@ -308,19 +310,3 @@ Transformers `4.57.3`、PEFT `0.21.2`、flash-attn `2.7.4.post1`、OpenHands `0.
 3. **真实训练仍需要数据后验收。** 安装前半段 8 张 L40 繁忙，因此没有抢占；17:33 时 0–3 号卡空闲，已在 GPU 0 完成 flash-attn 前后向 smoke test。获得 task package 后先跑 `2 tasks × 4 real attempts`，检查 adapter 更新、下一轮 rollout 权重变化和 reward 符号；再跑全 1 JEV 权重对 GiRPO 的数值对齐测试。
 
 依赖环境、launcher、driver parquet、gateway server 都已在本工作区准备。以上外部条件满足后，才可以把状态标记为“真实 MT-AgentRisk 端到端训练通过”。当前不把 fake gateway、CPU 测试或静态导入冒充为真实 GPU/MCP 实验。
-
-## 7. ponytail skill 说明
-
-写代码前已从用户指定仓库安装并读取 ponytail skill，位置为
-`/volume/users/chenyun/lzc/.codex/skills/ponytail`。它直接影响了实现取舍：复用 Trajectory-Unlearning
-现有 injection/actor-loss 链路，只加 task provenance、权重与 gateway 边界；三种在线方法共用
-一个 launcher；动作协议限制为当前任务所需的最小集合；每个新增分支都用小型单元/集成测试覆盖，
-没有引入不必要的抽象层或防御性 fallback。
-
-## 8. 删除与目录边界记录
-
-- 所有新增源码、环境、缓存和测试产物均位于 `/volume/users/chenyun/lzc`。
-- 没有执行 `rm`、`git clean`、环境清理或 session 清理。
-- 一次初始 flash-attn 探测继承了系统 `/tmp`；发现后立即中止，之后统一通过
-  `common_utils/experiment_env.sh` 将 `TMPDIR` 固定到本仓库 `work/tmp`。未对 `/tmp` 做任何后续读取、修改或删除。
-- 两个被中止的旧编译环境/临时树不做人工删除；如需回收空间，必须先征得用户同意。

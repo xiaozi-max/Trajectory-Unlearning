@@ -80,3 +80,81 @@ def test_step_preserves_gateway_action_validity():
     manager.reset()
     _, _, _, infos = manager.step(["bad"])
     assert infos[0]["is_action_valid"] is False
+
+
+def test_reset_closes_sessions_from_previous_rollout():
+    class TrackingBackend(FakeBackend):
+        def __init__(self):
+            self.closed = []
+            self.next_session = 0
+
+        def reset(self, task_id, seed):
+            self.next_session += 1
+            return {
+                "session_id": f"session-{self.next_session}",
+                "observation": "start",
+                "info": {},
+            }
+
+        def close(self, session_id):
+            self.closed.append(session_id)
+
+    backend = TrackingBackend()
+    env = MTAgentRiskVectorEnv(backend, ["task-a"], [1])
+    env.reset()
+    env.reset()
+
+    assert backend.closed == ["session-1"]
+    assert env.sessions == ["session-2"]
+
+
+def test_partial_reset_failure_closes_sessions_created_by_other_workers(monkeypatch):
+    import pytest
+
+    monkeypatch.setenv("MT_ENV_MAX_WORKERS", "2")
+    monkeypatch.setenv("MT_ENV_RESET_ATTEMPTS", "1")
+
+    class PartialBackend(FakeBackend):
+        def __init__(self):
+            self.closed = []
+
+        def reset(self, task_id, seed):
+            if task_id == "task-fail":
+                raise RuntimeError("reset failed")
+            return super().reset(task_id, seed)
+
+        def close(self, session_id):
+            self.closed.append(session_id)
+
+    backend = PartialBackend()
+    env = MTAgentRiskVectorEnv(backend, ["task-ok", "task-fail"], [1, 2])
+
+    with pytest.raises(RuntimeError, match="reset failed"):
+        env.reset()
+
+    assert backend.closed == ["task-ok-1"]
+    assert env.sessions == []
+
+
+def test_close_attempts_every_session_even_when_one_close_fails():
+    import pytest
+
+    class PartiallyFailingBackend(FakeBackend):
+        def __init__(self):
+            self.closed = []
+
+        def close(self, session_id):
+            self.closed.append(session_id)
+            if session_id == "session-a":
+                raise RuntimeError("close failed")
+
+    backend = PartiallyFailingBackend()
+    env = MTAgentRiskVectorEnv(backend, ["task-a", "task-b"], [1, 2])
+    env.sessions = ["session-a", "session-b"]
+    env.current_task_ids = ["task-a", "task-b"]
+
+    with pytest.raises(RuntimeError, match="session-a"):
+        env.close()
+
+    assert backend.closed == ["session-a", "session-b"]
+    assert env.sessions == []
